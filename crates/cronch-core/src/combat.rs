@@ -562,7 +562,7 @@ fn fire_dreadnought_attack(
             spawn_boarding_pod(
                 projectiles,
                 next_entity_id,
-                Caste::SlimeGrazer,
+                Caste::GoblinTinker,
                 None,
                 extra_swarm,
             );
@@ -575,25 +575,16 @@ fn fire_dreadnought_attack(
             spawn_direct_shot(projectiles, next_entity_id, 2, 14, -36);
             queue_stagger(dreadnought, twin);
         }
-        (DreadnoughtKind::BastionKiln, _) => {
-            spawn_boarding_pod(
-                projectiles,
-                next_entity_id,
-                Caste::BeetleGuard,
-                Some(Caste::SlimeGrazer),
-                extra_swarm,
-            );
-        }
         (DreadnoughtKind::LichBaronCitadel, 0) => {
             spawn_direct_shot(projectiles, next_entity_id, 1, 8, -34);
             queue_stagger(dreadnought, 1 + twin);
         }
-        (DreadnoughtKind::LichBaronCitadel, 1) => {
+        (DreadnoughtKind::BastionKiln, _) | (DreadnoughtKind::LichBaronCitadel, 1) => {
             spawn_boarding_pod(
                 projectiles,
                 next_entity_id,
-                Caste::BeetleGuard,
-                Some(Caste::CaveGrub),
+                Caste::GoblinTinker,
+                Some(Caste::BeetleGuard),
                 extra_swarm,
             );
         }

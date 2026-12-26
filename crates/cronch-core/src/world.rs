@@ -39,6 +39,7 @@ pub const LAUNCH_SWEET_MAX: u8 = 42;
 pub const PICKUP_LOCK_TICKS: u8 = 21;
 pub const DOOR_COOLDOWN_TICKS: u8 = 10;
 pub const STARTING_BOLTS: u16 = 10;
+pub const SPECIALIST_RESPAWN_TICKS: u16 = 1800;
 
 #[must_use]
 pub const fn within_tile_reach(
@@ -77,6 +78,7 @@ pub struct LooseItem {
     pub vel: SubVel,
     pub pickup_lock_ticks: u8,
     pub on_ground: bool,
+    pub player_dropped: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -164,6 +166,7 @@ pub struct RoomOutbox {
     pub cannon_orders: Vec<CannonOrder>,
     pub bonus_bolts: u16,
     pub rig_heal_bonus: u16,
+    pub rig_chip_damage: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +197,7 @@ pub struct SimWorld {
     pub relics: RelicSet,
     pub rng: TickRng,
     pub events: Vec<SimEvent>,
+    specialist_respawn_timer: u16,
     next_entity_id: u32,
 }
 
@@ -251,6 +255,7 @@ impl SimWorld {
             relics: RelicSet::empty(),
             rng,
             events: Vec::new(),
+            specialist_respawn_timer: SPECIALIST_RESPAWN_TICKS,
             next_entity_id,
         }
     }
@@ -297,6 +302,7 @@ impl SimWorld {
 
         self.step_player(input, &mut outbox);
         self.tick_all_rooms(&mut outbox);
+        self.tick_specialist_respawn();
         self.flush_outbox(outbox);
         self.step_combat_and_waves();
     }
@@ -513,6 +519,9 @@ impl SimWorld {
 
         if self.player.launch_dash_ticks > 0 {
             self.player.launch_dash_ticks -= 1;
+            if self.player.launch_dash_ticks == 0 {
+                self.player.launch_sweet_spot = false;
+            }
         } else {
             let base_speed = if self.player.daze_ticks > 0 { 10 } else { 24 };
             let target_vx = i32::from(input.move_x.clamp(-1, 1)).saturating_mul(base_speed);
@@ -591,11 +600,17 @@ impl SimWorld {
         }
 
         let target_pos = SubPos::tile_center(target_x, target_y);
-        if let Some(c_idx) = self.rooms[room_idx].critters.iter().position(|c| {
-            !c.is_stunned()
-                && (c.pos.manhattan_dist(target_pos) <= 2 * TILE_SUB
-                    || c.pos.manhattan_dist(self.player.pos) <= 2 * TILE_SUB)
-        }) {
+        if let Some((c_idx, _)) = self.rooms[room_idx]
+            .critters
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                !c.is_stunned()
+                    && (c.pos.manhattan_dist(target_pos) <= 2 * TILE_SUB
+                        || c.pos.manhattan_dist(self.player.pos) <= 2 * TILE_SUB)
+            })
+            .min_by_key(|(_, c)| c.pos.manhattan_dist(target_pos))
+        {
             stun_critter(
                 &mut self.rooms[room_idx].critters,
                 c_idx,
@@ -628,6 +643,7 @@ impl SimWorld {
                     vel: SubVel { vx: 0, vy: 12 },
                     pickup_lock_ticks: 0,
                     on_ground: false,
+                    player_dropped: false,
                 });
             }
             self.events.push(SimEvent::RockShattered {
@@ -657,6 +673,7 @@ impl SimWorld {
                     self.events.push(SimEvent::ItemScooped {
                         room: room_id,
                         item: removed.kind,
+                        from_player_drop: removed.player_dropped,
                     });
                 }
                 continue;
@@ -665,10 +682,10 @@ impl SimWorld {
             if let Some(c_idx) = self.rooms[room_idx]
                 .critters
                 .iter()
-                .position(|c| c.is_stunned() && c.pos.manhattan_dist(ppos) <= radius)
+                .position(|c| c.is_capturable() && c.pos.manhattan_dist(ppos) <= radius)
             {
                 let removed = self.rooms[room_idx].critters.remove(c_idx);
-                if removed.caste == Caste::GoblinWarchief {
+                if removed.caste == Caste::GoblinWarchief && !removed.is_stunned() {
                     trigger_morale_shatter(
                         &mut self.rooms[room_idx].critters,
                         removed.pos,
@@ -682,6 +699,7 @@ impl SimWorld {
                     self.events.push(SimEvent::ItemScooped {
                         room: room_id,
                         item,
+                        from_player_drop: false,
                     });
                 }
                 continue;
@@ -771,6 +789,7 @@ impl SimWorld {
             },
             pickup_lock_ticks: PICKUP_LOCK_TICKS,
             on_ground: false,
+            player_dropped: true,
         });
     }
 
@@ -825,6 +844,7 @@ impl SimWorld {
                             vel: SubVel { vx: 0, vy: 18 },
                             pickup_lock_ticks: 0,
                             on_ground: false,
+                            player_dropped: false,
                         });
                     }
                     self.events.push(SimEvent::MachineDemolished {
@@ -850,7 +870,20 @@ impl SimWorld {
         let mut idx = 0usize;
         while idx < self.rooms[room_idx].loose_items.len() && self.player.head_stack.len() < cap {
             let can_pick = self.rooms[room_idx].loose_items.get(idx).is_some_and(|it| {
-                it.pickup_lock_ticks == 0 && it.pos.manhattan_dist(ppos) <= TILE_SUB / 2
+                it.pickup_lock_ticks == 0
+                    && it.pos.manhattan_dist(ppos) <= TILE_SUB / 2
+                    && machine_at_sub(
+                        &self.rooms[room_idx].machines,
+                        it.pos,
+                        MachineKind::Conveyor,
+                    )
+                    .is_none()
+                    && machine_at_sub(
+                        &self.rooms[room_idx].machines,
+                        it.pos,
+                        MachineKind::PneumaticLift,
+                    )
+                    .is_none()
             });
             if can_pick {
                 let removed = self.rooms[room_idx].loose_items.remove(idx);
@@ -858,6 +891,7 @@ impl SimWorld {
                     self.events.push(SimEvent::ItemScooped {
                         room: room_id,
                         item: removed.kind,
+                        from_player_drop: removed.player_dropped,
                     });
                 }
             } else {
@@ -904,6 +938,7 @@ impl SimWorld {
                     vel: SubVel { vx: 12, vy: 0 },
                     pickup_lock_ticks: 0,
                     on_ground: false,
+                    player_dropped: false,
                 });
         }
 
@@ -918,7 +953,63 @@ impl SimWorld {
             );
         }
 
+        if outbox.rig_chip_damage > 0 {
+            self.rig.hp = self.rig.hp.saturating_sub(outbox.rig_chip_damage);
+            self.events.push(SimEvent::RigDamaged {
+                amount: outbox.rig_chip_damage,
+                remaining_hp: self.rig.hp,
+            });
+        }
+
         self.heal_rig(outbox.rig_heal_bonus);
+    }
+
+    fn tick_specialist_respawn(&mut self) {
+        if self.specialist_respawn_timer <= 1 {
+            self.respawn_missing_specialists();
+            self.specialist_respawn_timer = SPECIALIST_RESPAWN_TICKS;
+        } else {
+            self.specialist_respawn_timer -= 1;
+        }
+    }
+
+    fn respawn_missing_specialists(&mut self) {
+        let cav_idx = RoomId::CavernWorld.index();
+        let goblin_hoard_pos = self.rooms[cav_idx]
+            .goblin_hoard_pos
+            .unwrap_or_else(|| SubPos::tile_floor_origin(16, 12));
+        let roster = [
+            (
+                Caste::SlimeCrown,
+                11u16,
+                6u16,
+                SubPos::tile_floor_origin(11, 6),
+            ),
+            (
+                Caste::BeetleMatriarch,
+                31,
+                6,
+                SubPos::tile_floor_origin(31, 6),
+            ),
+            (Caste::GoblinWarchief, 17, 12, goblin_hoard_pos),
+            (Caste::GoblinChef, 16, 12, goblin_hoard_pos),
+            (Caste::GoblinTinker, 18, 12, goblin_hoard_pos),
+        ];
+        for (caste, x, y, nest) in roster {
+            let exists = self.rooms[cav_idx]
+                .critters
+                .iter()
+                .any(|c| c.caste == caste);
+            if !exists {
+                let id = self.alloc_id();
+                self.rooms[cav_idx].critters.push(Critter::new(
+                    id,
+                    caste,
+                    SubPos::tile_floor_origin(x, y),
+                    nest,
+                ));
+            }
+        }
     }
 
     fn step_combat_and_waves(&mut self) {
@@ -1099,6 +1190,8 @@ impl SimWorld {
         });
         self.heal_rig(heal);
         self.projectiles.clear();
+        self.respawn_missing_specialists();
+        self.specialist_respawn_timer = SPECIALIST_RESPAWN_TICKS;
         self.events.push(SimEvent::DreadnoughtDefeated {
             wave,
             bolts_awarded,
@@ -1152,6 +1245,7 @@ fn tick_room(room: &mut RoomState, player_pos: Option<SubPos>, ctx: &mut RoomTic
             },
             pickup_lock_ticks: 0,
             on_ground: false,
+            player_dropped: false,
         });
     }
 
@@ -1192,18 +1286,23 @@ fn tick_room(room: &mut RoomState, player_pos: Option<SubPos>, ctx: &mut RoomTic
         }
     }
 
-    for (kind, pos) in e_summary.spawned_items {
+    for (kind, pos, vel) in e_summary.spawned_items {
         let id = EntityId(*ctx.next_entity_id);
         *ctx.next_entity_id = ctx.next_entity_id.saturating_add(1);
         room.loose_items.push(LooseItem {
             id,
             kind,
             pos,
-            vel: SubVel { vx: 0, vy: 8 },
+            vel,
             pickup_lock_ticks: 0,
             on_ground: false,
+            player_dropped: false,
         });
     }
+    ctx.outbox.rig_chip_damage = ctx
+        .outbox
+        .rig_chip_damage
+        .saturating_add(e_summary.rig_chip_damage);
 
     tick_critter_machine_interactions(room, ctx.relics, ctx.rng, ctx.events);
     tick_loose_items(room, ctx.relics, ctx.outbox);
@@ -1224,7 +1323,9 @@ fn tick_critter_machine_interactions(
         };
         let is_bait_slime = c.caste.species() == Species::GlowSlime
             && matches!(c.behavior, CritterBehavior::SeekBait { .. });
-        let eligible = c.is_stunned() || is_bait_slime;
+        let is_shattered_goblin =
+            c.caste.species() == Species::RivalGoblin && c.morale_shatter_ticks > 0;
+        let eligible = c.is_capturable() || is_bait_slime || is_shattered_goblin;
 
         if eligible {
             if let Some(tc) = room.grid.coord_at_sub(c.pos)
@@ -1234,7 +1335,7 @@ fn tick_critter_machine_interactions(
                     .find(|m| m.can_ingest_raw() && m.occupies(tc.x(), tc.y()))
                 && press.ingest_raw(RawKind::Critter, relics)
             {
-                if c.caste == Caste::GoblinWarchief {
+                if c.caste == Caste::GoblinWarchief && !c.is_stunned() {
                     ingested_warchief_pos = Some(c.pos);
                 }
                 room.critters.remove(idx);
@@ -1242,21 +1343,44 @@ fn tick_critter_machine_interactions(
             }
             if let Some(conv_dir) = machine_at_sub(&room.machines, c.pos, MachineKind::Conveyor) {
                 if let Some(slot) = room.critters.get_mut(idx) {
-                    slot.pos.x = SubCoord(slot.pos.x.0.saturating_add(
+                    let cand_x = slot.pos.x.0.saturating_add(
                         conv_dir.sign().saturating_mul(relics.conveyor_speed_sub()),
-                    ));
+                    );
+                    if !room
+                        .grid
+                        .is_solid_i32(SubCoord(cand_x).to_tile_floor(), slot.pos.y.to_tile_floor())
+                    {
+                        slot.pos.x = SubCoord(cand_x);
+                    }
                 }
             } else if let Some(lift_dir) =
                 machine_at_sub(&room.machines, c.pos, MachineKind::PneumaticLift)
-                && let Some(slot) = room.critters.get_mut(idx)
             {
-                slot.pos.y = SubCoord(slot.pos.y.0.saturating_add(relics.lift_speed_sub()));
-                slot.pos.x = SubCoord(
-                    slot.pos
-                        .x
-                        .0
-                        .saturating_add(lift_dir.sign().saturating_mul(4)),
-                );
+                let tx = c.pos.x.to_tile_floor();
+                let ty = c.pos.y.to_tile_floor();
+                let lift_above = u16::try_from(tx)
+                    .ok()
+                    .zip(u16::try_from(ty + 1).ok())
+                    .is_some_and(|(ux, uy)| {
+                        room.machines
+                            .iter()
+                            .any(|m| m.kind == MachineKind::PneumaticLift && m.occupies(ux, uy))
+                    });
+                if let Some(slot) = room.critters.get_mut(idx) {
+                    if lift_above {
+                        let cand_y = slot.pos.y.0.saturating_add(relics.lift_speed_sub());
+                        if !room.grid.is_solid_i32(tx, SubCoord(cand_y).to_tile_floor()) {
+                            slot.pos.y = SubCoord(cand_y);
+                        }
+                    } else {
+                        let cand_x = slot.pos.x.0.saturating_add(
+                            lift_dir.sign().saturating_mul(relics.conveyor_speed_sub()),
+                        );
+                        if !room.grid.is_solid_i32(SubCoord(cand_x).to_tile_floor(), ty) {
+                            slot.pos.x = SubCoord(cand_x);
+                        }
+                    }
+                }
             }
         }
         idx += 1;
@@ -1592,16 +1716,20 @@ fn build_cavern_grid(archetype: CavernArchetype, rng: &mut TickRng) -> TileGrid 
         grid.set_xy(14, y, Tile::Empty);
         grid.set_xy(28, y, Tile::Empty);
     }
+    grid.set_xy(14, 11, Tile::Scaffold);
+    grid.set_xy(28, 11, Tile::Scaffold);
 
     for (x, y, tile) in [
         (12, 31, Tile::OreSeam),
         (13, 31, Tile::OreSeam),
         (22, 32, Tile::FloraPatch),
         (23, 32, Tile::FloraPatch),
-        (8, 10, Tile::FloraPatch),
-        (9, 10, Tile::FloraPatch),
-        (33, 10, Tile::OreSeam),
-        (34, 10, Tile::OreSeam),
+        (8, 5, Tile::FloraPatch),
+        (9, 5, Tile::FloraPatch),
+        (5, 6, Tile::FloraPatch),
+        (33, 5, Tile::OreSeam),
+        (34, 5, Tile::OreSeam),
+        (35, 6, Tile::OreSeam),
     ] {
         grid.set_xy(x, y, tile);
     }
@@ -1689,6 +1817,10 @@ fn build_cavern_starter_factory(next_entity_id: &mut u32) -> (Vec<Machine>, Vec<
         (ItemKind::Raw(RawKind::Ore), SubPos::tile_center(22, 19)),
         (ItemKind::Raw(RawKind::Ore), SubPos::tile_center(23, 19)),
         (ItemKind::Raw(RawKind::Flora), SubPos::tile_center(25, 19)),
+        (
+            ItemKind::Raw(RawKind::Flora),
+            SubPos::tile_floor_origin(12, 12),
+        ),
     ] {
         let id = EntityId(*next_entity_id);
         *next_entity_id = next_entity_id.saturating_add(1);
@@ -1699,6 +1831,7 @@ fn build_cavern_starter_factory(next_entity_id: &mut u32) -> (Vec<Machine>, Vec<
             vel: SubVel { vx: 0, vy: 0 },
             pickup_lock_ticks: 0,
             on_ground: true,
+            player_dropped: false,
         });
     }
     (machines, loose_items)
@@ -1802,6 +1935,8 @@ fn apply_archetype_features(grid: &mut TileGrid, archetype: CavernArchetype) {
                 grid.set_xy(12, y, Tile::Empty);
                 grid.set_xy(30, y, Tile::Empty);
             }
+            grid.set_xy(12, 5, Tile::Scaffold);
+            grid.set_xy(30, 5, Tile::Scaffold);
             for x in 10..=32 {
                 grid.set_xy(x, 3, Tile::Empty);
             }
@@ -1810,7 +1945,12 @@ fn apply_archetype_features(grid: &mut TileGrid, archetype: CavernArchetype) {
             grid.set_xy(31, 2, Tile::OreSeam);
         }
         CavernArchetype::SwarmCatacombs => {
-            for x in 6..=36 {
+            for x in 3..=4 {
+                for y in 6..=15 {
+                    grid.set_xy(x, y, Tile::Empty);
+                }
+            }
+            for x in [7u16, 8, 32, 33] {
                 grid.set_xy(x, 10, Tile::Empty);
                 grid.set_xy(x, 11, Tile::Empty);
             }
@@ -1935,6 +2075,7 @@ fn build_colony_vault_room(next_entity_id: &mut u32) -> RoomState {
             vel: SubVel { vx: 0, vy: 0 },
             pickup_lock_ticks: 0,
             on_ground: true,
+            player_dropped: false,
         });
     }
 

@@ -128,6 +128,7 @@ pub struct Critter {
     pub behavior: CritterBehavior,
     pub morale_shatter_ticks: u16,
     pub speech_ticks_left: u8,
+    pub speech_emote: CreatureEmote,
     pub chatter_cooldown_ticks: u16,
 }
 
@@ -145,6 +146,7 @@ impl Critter {
             behavior: CritterBehavior::Roam { patrol_ticks: 60 },
             morale_shatter_ticks: 0,
             speech_ticks_left: 0,
+            speech_emote: CreatureEmote::Forage,
             chatter_cooldown_ticks: 0,
         }
     }
@@ -155,7 +157,15 @@ impl Critter {
     }
 
     #[must_use]
-    pub const fn emote(&self) -> CreatureEmote {
+    pub const fn is_capturable(&self) -> bool {
+        matches!(
+            self.behavior,
+            CritterBehavior::StunnedRagdoll { .. } | CritterBehavior::Pacified { .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn behavior_emote(&self) -> CreatureEmote {
         match self.behavior {
             CritterBehavior::Pacified { .. } => CreatureEmote::Heart,
             CritterBehavior::TelegraphCharge { .. }
@@ -176,6 +186,41 @@ impl Critter {
         }
     }
 
+    #[must_use]
+    pub const fn emote(&self) -> CreatureEmote {
+        if self.speech_ticks_left > 0 {
+            self.speech_emote
+        } else {
+            self.behavior_emote()
+        }
+    }
+
+    pub fn speak(
+        &mut self,
+        emote: CreatureEmote,
+        force: bool,
+        room: RoomId,
+        rng: &mut TickRng,
+        events: &mut Vec<SimEvent>,
+    ) {
+        if !force && self.chatter_cooldown_ticks > 0 {
+            return;
+        }
+        let speech = 18u8.saturating_add(u8::try_from(rng.next_range_u32(13)).unwrap_or(0));
+        let cooldown = 90u16.saturating_add(u16::try_from(rng.next_range_u32(61)).unwrap_or(0));
+        self.speech_ticks_left = speech;
+        self.speech_emote = emote;
+        self.chatter_cooldown_ticks = cooldown;
+        events.push(SimEvent::CreatureChatter {
+            id: self.id,
+            species: self.caste.species(),
+            caste: self.caste,
+            emote,
+            room,
+            pos: self.pos,
+        });
+    }
+
     pub fn transition_behavior(
         &mut self,
         next: CritterBehavior,
@@ -184,20 +229,17 @@ impl Critter {
         events: &mut Vec<SimEvent>,
     ) {
         let changed = discriminant(&self.behavior) != discriminant(&next);
+        let urgent = matches!(
+            next,
+            CritterBehavior::StunnedRagdoll { .. }
+                | CritterBehavior::Flee { .. }
+                | CritterBehavior::Pacified { .. }
+                | CritterBehavior::TelegraphCharge { .. }
+        );
         self.behavior = next;
-        if changed && self.chatter_cooldown_ticks == 0 {
-            let speech = 18u8.saturating_add(u8::try_from(rng.next_range_u32(13)).unwrap_or(0));
-            let cooldown = 90u16.saturating_add(u16::try_from(rng.next_range_u32(61)).unwrap_or(0));
-            self.speech_ticks_left = speech;
-            self.chatter_cooldown_ticks = cooldown;
-            events.push(SimEvent::CreatureChatter {
-                id: self.id,
-                species: self.caste.species(),
-                caste: self.caste,
-                emote: self.emote(),
-                room,
-                pos: self.pos,
-            });
+        if changed {
+            let emote = self.behavior_emote();
+            self.speak(emote, urgent, room, rng, events);
         }
     }
 }
@@ -304,10 +346,20 @@ pub struct EcologyItemSnapshot {
 
 #[derive(Clone, Debug, Default)]
 pub struct EcologyTickSummary {
-    pub spawned_items: Vec<(ItemKind, SubPos)>,
+    pub spawned_items: Vec<(ItemKind, SubPos, SubVel)>,
     pub consumed_item_indices: Vec<usize>,
     pub stunned_targets: Vec<usize>,
     pub tampered_machines: Vec<usize>,
+    pub rig_chip_damage: u16,
+}
+
+#[derive(Clone, Copy)]
+struct CritterSnapshot {
+    id: EntityId,
+    caste: Caste,
+    pos: SubPos,
+    stunned: bool,
+    speaking: bool,
 }
 
 pub struct EcologyContext<'a> {
@@ -328,9 +380,15 @@ pub fn tick_ecology(
     events: &mut Vec<SimEvent>,
 ) -> EcologyTickSummary {
     let mut summary = EcologyTickSummary::default();
-    let snapshots: Vec<(EntityId, Caste, SubPos, bool)> = critters
+    let snapshots: Vec<CritterSnapshot> = critters
         .iter()
-        .map(|c| (c.id, c.caste, c.pos, c.is_stunned()))
+        .map(|c| CritterSnapshot {
+            id: c.id,
+            caste: c.caste,
+            pos: c.pos,
+            stunned: c.is_stunned(),
+            speaking: c.speech_ticks_left > 0,
+        })
         .collect();
 
     for idx in 0..critters.len() {
@@ -355,8 +413,9 @@ pub fn tick_ecology(
         };
 
         step_critter_behavior(ctx, &mut c, &meta, &mut step_mut);
+        maybe_social_banter(ctx, &mut c, &snapshots, step_mut.rng, step_mut.events);
 
-        integrate_critter_physics(ctx, &mut c, rng, events);
+        integrate_critter_physics(ctx, &mut c, step_mut.rng, step_mut.events, step_mut.summary);
 
         if let Some(slot) = critters.get_mut(idx) {
             *slot = c;
@@ -381,18 +440,42 @@ pub fn tick_ecology(
     summary
 }
 
-fn has_leader_aura(
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
-    leader_caste: Caste,
-    pos: SubPos,
-) -> bool {
-    snapshots.iter().any(|&(_, caste, lpos, stunned)| {
-        caste == leader_caste && !stunned && pos.manhattan_dist(lpos) <= AURA_RADIUS_SUB
+fn has_leader_aura(snapshots: &[CritterSnapshot], leader_caste: Caste, pos: SubPos) -> bool {
+    snapshots.iter().any(|s| {
+        s.caste == leader_caste && !s.stunned && pos.manhattan_dist(s.pos) <= AURA_RADIUS_SUB
     })
 }
 
+fn maybe_social_banter(
+    ctx: &EcologyContext<'_>,
+    c: &mut Critter,
+    snapshots: &[CritterSnapshot],
+    rng: &mut TickRng,
+    events: &mut Vec<SimEvent>,
+) {
+    if c.is_stunned()
+        || c.chatter_cooldown_ticks > 0
+        || c.speech_ticks_left > 0
+        || matches!(c.behavior, CritterBehavior::Flee { .. })
+    {
+        return;
+    }
+    let species = c.caste.species();
+    let buddy_speaking = snapshots.iter().any(|s| {
+        s.id != c.id
+            && !s.stunned
+            && s.speaking
+            && s.caste.species() == species
+            && c.pos.manhattan_dist(s.pos) <= 3 * TILE_SUB
+    });
+    if buddy_speaking && rng.next_range_u32(24) == 0 {
+        let emote = c.behavior_emote();
+        c.speak(emote, false, ctx.room, rng, events);
+    }
+}
+
 struct StepMeta<'a> {
-    snapshots: &'a [(EntityId, Caste, SubPos, bool)],
+    snapshots: &'a [CritterSnapshot],
     slime_aura: bool,
     beetle_aura: bool,
 }
@@ -536,7 +619,7 @@ fn step_override_behavior(
 fn step_slime(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     slime_aura: bool,
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
@@ -598,6 +681,21 @@ fn step_slime(
         return;
     }
 
+    if step_slime_graze(ctx, c, slime_aura, rng, events, summary) {
+        return;
+    }
+
+    step_roam(ctx, c, 8, rng, events);
+}
+
+fn step_slime_graze(
+    ctx: &EcologyContext<'_>,
+    c: &mut Critter,
+    slime_aura: bool,
+    rng: &mut TickRng,
+    events: &mut Vec<SimEvent>,
+    summary: &mut EcologyTickSummary,
+) -> bool {
     if let CritterBehavior::Graze { progress, cooldown } = c.behavior {
         c.vel.vx = 0;
         if cooldown > 0 {
@@ -605,15 +703,20 @@ fn step_slime(
                 progress: 0,
                 cooldown: cooldown - 1,
             };
-            return;
+            return true;
         }
         if is_adjacent_to_tile(ctx.grid, c.pos, Tile::FloraPatch) {
             let gain = if slime_aura { 2 } else { 1 };
             let next_progress = progress.saturating_add(gain);
             if next_progress >= 240 {
-                summary
-                    .spawned_items
-                    .push((ItemKind::Raw(RawKind::Flora), c.pos));
+                summary.spawned_items.push((
+                    ItemKind::Raw(RawKind::Flora),
+                    c.pos,
+                    SubVel { vx: 0, vy: 8 },
+                ));
+                if slime_aura || c.caste == Caste::SlimeCrown {
+                    c.speak(CreatureEmote::Heart, false, ctx.room, rng, events);
+                }
                 c.behavior = CritterBehavior::Graze {
                     progress: 0,
                     cooldown: 120,
@@ -624,7 +727,7 @@ fn step_slime(
                     cooldown: 0,
                 };
             }
-            return;
+            return true;
         }
     }
 
@@ -639,10 +742,9 @@ fn step_slime(
             rng,
             events,
         );
-        return;
+        return true;
     }
-
-    step_roam(ctx, c, 8, rng, events);
+    false
 }
 
 fn step_beetle_miner(
@@ -672,9 +774,16 @@ fn step_beetle_miner(
             return;
         };
         if progress >= 240 {
-            summary
-                .spawned_items
-                .push((ItemKind::Raw(RawKind::Ore), c.pos));
+            let kick_vx = c.facing.flip().sign().saturating_mul(16);
+            summary.spawned_items.push((
+                ItemKind::Raw(RawKind::Ore),
+                c.pos,
+                SubVel {
+                    vx: kick_vx,
+                    vy: 16,
+                },
+            ));
+            c.speak(CreatureEmote::Forage, false, ctx.room, rng, events);
             c.behavior = CritterBehavior::MineSeam { progress: 0 };
         } else {
             c.behavior = CritterBehavior::MineSeam { progress };
@@ -688,12 +797,47 @@ fn step_beetle_miner(
 fn step_beetle_guard(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     beetle_aura: bool,
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
     summary: &mut EcologyTickSummary,
 ) {
+    if step_guard_active_charge(ctx, c, snapshots, rng, events, summary) {
+        return;
+    }
+
+    let detect_range = if beetle_aura {
+        9 * TILE_SUB
+    } else {
+        7 * TILE_SUB
+    };
+    if let Some(dir) = find_guard_target(ctx, snapshots, c.id, c.pos, detect_range) {
+        c.facing = dir;
+        c.vel.vx = 0;
+        c.transition_behavior(
+            CritterBehavior::TelegraphCharge {
+                dir,
+                ticks_remaining: 30,
+            },
+            ctx.room,
+            rng,
+            events,
+        );
+        return;
+    }
+
+    step_roam(ctx, c, 12, rng, events);
+}
+
+fn step_guard_active_charge(
+    ctx: &EcologyContext<'_>,
+    c: &mut Critter,
+    snapshots: &[CritterSnapshot],
+    rng: &mut TickRng,
+    events: &mut Vec<SimEvent>,
+    summary: &mut EcologyTickSummary,
+) -> bool {
     match c.behavior {
         CritterBehavior::TelegraphCharge {
             dir,
@@ -717,7 +861,7 @@ fn step_beetle_guard(
                     ticks_remaining: ticks_remaining - 1,
                 };
             }
-            return;
+            true
         }
         CritterBehavior::Charge {
             dir,
@@ -725,13 +869,13 @@ fn step_beetle_guard(
         } => {
             c.facing = dir;
             c.vel.vx = dir.sign() * 32;
-            for (t_idx, &(tid, tcaste, tpos, tstunned)) in snapshots.iter().enumerate() {
-                if tid == c.id || tstunned {
+            for (t_idx, s) in snapshots.iter().enumerate() {
+                if s.id == c.id || s.stunned {
                     continue;
                 }
-                if faction_relation(Species::ArmoredBeetle, tcaste.species())
+                if faction_relation(Species::ArmoredBeetle, s.caste.species())
                     == FactionRelation::Hostile
-                    && c.pos.manhattan_dist(tpos) <= TILE_SUB
+                    && c.pos.manhattan_dist(s.pos) <= TILE_SUB
                 {
                     summary.stunned_targets.push(t_idx);
                     c.vel.vx = 0;
@@ -741,8 +885,23 @@ fn step_beetle_guard(
                         rng,
                         events,
                     );
-                    return;
+                    return true;
                 }
+            }
+            if ctx.room == RoomId::CavernWorld
+                && c.pos.y.to_tile_floor() >= 19
+                && let Some(tc) = ctx.grid.coord_at_sub(c.pos)
+                && let Some(m_idx) = ctx.machines.iter().position(|m| m.occupies(tc.x(), tc.y()))
+            {
+                summary.tampered_machines.push(m_idx);
+                c.vel.vx = 0;
+                c.transition_behavior(
+                    CritterBehavior::Roam { patrol_ticks: 60 },
+                    ctx.room,
+                    rng,
+                    events,
+                );
+                return true;
             }
             if ticks_remaining <= 1 {
                 c.vel.vx = 0;
@@ -758,7 +917,7 @@ fn step_beetle_guard(
                     ticks_remaining: ticks_remaining - 1,
                 };
             }
-            return;
+            true
         }
         CritterBehavior::Roam { .. }
         | CritterBehavior::Flee { .. }
@@ -772,51 +931,57 @@ fn step_beetle_guard(
         | CritterBehavior::JumpOver { .. }
         | CritterBehavior::BrewBroth { .. }
         | CritterBehavior::TamperMachine { .. }
-        | CritterBehavior::StunnedRagdoll { .. } => {}
+        | CritterBehavior::StunnedRagdoll { .. } => false,
     }
-
-    let detect_range = if beetle_aura {
-        9 * TILE_SUB
-    } else {
-        7 * TILE_SUB
-    };
-    if let Some(dir) = find_guard_target(snapshots, c.id, c.pos, detect_range) {
-        c.facing = dir;
-        c.vel.vx = 0;
-        c.transition_behavior(
-            CritterBehavior::TelegraphCharge {
-                dir,
-                ticks_remaining: 30,
-            },
-            ctx.room,
-            rng,
-            events,
-        );
-        return;
-    }
-
-    step_roam(ctx, c, 12, rng, events);
 }
 
 fn find_guard_target(
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    ctx: &EcologyContext<'_>,
+    snapshots: &[CritterSnapshot],
     self_id: EntityId,
     pos: SubPos,
     detect_range: i32,
 ) -> Option<Dir> {
-    for &(tid, tcaste, tpos, tstunned) in snapshots {
-        if tid == self_id || tstunned {
+    for s in snapshots {
+        if s.id == self_id || s.stunned {
             continue;
         }
-        if faction_relation(Species::ArmoredBeetle, tcaste.species()) == FactionRelation::Hostile
-            && tpos.y.0.saturating_sub(pos.y.0).saturating_abs() <= 2 * TILE_SUB
-            && tpos.x.0.saturating_sub(pos.x.0).saturating_abs() <= detect_range
+        if faction_relation(Species::ArmoredBeetle, s.caste.species()) == FactionRelation::Hostile
+            && s.pos.y.0.saturating_sub(pos.y.0).saturating_abs() <= 2 * TILE_SUB
+            && s.pos.x.0.saturating_sub(pos.x.0).saturating_abs() <= detect_range
         {
-            return Some(if tpos.x.0 >= pos.x.0 {
+            return Some(if s.pos.x.0 >= pos.x.0 {
                 Dir::Right
             } else {
                 Dir::Left
             });
+        }
+    }
+    if let Some(ppos) = ctx.player_pos
+        && ppos.y.0.saturating_sub(pos.y.0).saturating_abs() <= 2 * TILE_SUB
+        && ppos.x.0.saturating_sub(pos.x.0).saturating_abs() <= detect_range
+    {
+        return Some(if ppos.x.0 >= pos.x.0 {
+            Dir::Right
+        } else {
+            Dir::Left
+        });
+    }
+    if ctx.room == RoomId::CavernWorld && pos.y.to_tile_floor() >= 19 {
+        for m in &*ctx.machines {
+            let mpos = SubPos::tile_center(m.x, m.y);
+            if mpos.y.0.saturating_sub(pos.y.0).saturating_abs() <= 2 * TILE_SUB
+                && mpos.x.0.saturating_sub(pos.x.0).saturating_abs() <= detect_range
+            {
+                return Some(if mpos.x.0 >= pos.x.0 {
+                    Dir::Right
+                } else {
+                    Dir::Left
+                });
+            }
+        }
+        if pos.x.to_tile_floor() >= 25 {
+            return Some(Dir::Right);
         }
     }
     None
@@ -825,7 +990,7 @@ fn find_guard_target(
 fn step_goblin_scavenger(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
     summary: &mut EcologyTickSummary,
@@ -857,9 +1022,11 @@ fn step_goblin_scavenger(
     if let CritterBehavior::HaulToNest { carried } = c.behavior {
         let dx = c.nest_pos.x.0.saturating_sub(c.pos.x.0);
         if dx.saturating_abs() <= TILE_SUB / 2 {
-            summary
-                .spawned_items
-                .push((ItemKind::Raw(carried), c.nest_pos));
+            summary.spawned_items.push((
+                ItemKind::Raw(carried),
+                c.nest_pos,
+                SubVel { vx: 0, vy: 8 },
+            ));
             c.vel.vx = 0;
             c.transition_behavior(
                 CritterBehavior::Roam { patrol_ticks: 45 },
@@ -879,7 +1046,9 @@ fn step_goblin_scavenger(
         return;
     }
 
-    if let Some((item_idx, raw, item_pos)) = find_nearest_scavenge(ctx.items, c.pos, 8 * TILE_SUB) {
+    if let Some((item_idx, raw, item_pos)) =
+        find_nearest_scavenge(ctx.items, c.pos, c.nest_pos, 8 * TILE_SUB)
+    {
         let dx = item_pos.x.0.saturating_sub(c.pos.x.0);
         if dx.saturating_abs() <= TILE_SUB / 2
             && item_pos.y.0.saturating_sub(c.pos.y.0).saturating_abs() <= TILE_SUB
@@ -914,7 +1083,7 @@ fn step_goblin_scavenger(
 fn step_goblin_active_state(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
     summary: &mut EcologyTickSummary,
@@ -941,12 +1110,12 @@ fn step_goblin_active_state(
         CritterBehavior::FlankAmbush { dir, lunge_ticks } => {
             c.facing = dir;
             c.vel.vx = dir.sign() * 24;
-            for (t_idx, &(tid, tcaste, tpos, tstunned)) in snapshots.iter().enumerate() {
-                if tid == c.id || tstunned {
+            for (t_idx, s) in snapshots.iter().enumerate() {
+                if s.id == c.id || s.stunned {
                     continue;
                 }
-                if tcaste.species() == Species::ArmoredBeetle
-                    && c.pos.manhattan_dist(tpos) <= TILE_SUB
+                if s.caste.species() == Species::ArmoredBeetle
+                    && c.pos.manhattan_dist(s.pos) <= TILE_SUB
                 {
                     summary.stunned_targets.push(t_idx);
                     c.vel.vx = 0;
@@ -993,19 +1162,19 @@ fn step_goblin_active_state(
 fn try_start_goblin_ambush(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
 ) -> bool {
-    for &(tid, tcaste, tpos, tstunned) in snapshots {
-        if tid == c.id || tstunned {
+    for s in snapshots {
+        if s.id == c.id || s.stunned {
             continue;
         }
-        if tcaste.species() == Species::ArmoredBeetle
-            && tpos.manhattan_dist(c.nest_pos) <= 8 * TILE_SUB
-            && tpos.manhattan_dist(c.pos) <= 8 * TILE_SUB
+        if s.caste.species() == Species::ArmoredBeetle
+            && s.pos.manhattan_dist(c.nest_pos) <= 8 * TILE_SUB
+            && s.pos.manhattan_dist(c.pos) <= 8 * TILE_SUB
         {
-            let dir = if tpos.x.0 >= c.pos.x.0 {
+            let dir = if s.pos.x.0 >= c.pos.x.0 {
                 Dir::Right
             } else {
                 Dir::Left
@@ -1057,9 +1226,12 @@ fn step_goblin_chef(
         c.vel.vx = 0;
         let next = progress.saturating_add(1);
         if next >= 180 {
-            summary
-                .spawned_items
-                .push((ItemKind::GoblinBroth, c.nest_pos));
+            summary.spawned_items.push((
+                ItemKind::GoblinBroth,
+                c.nest_pos,
+                SubVel { vx: 0, vy: 8 },
+            ));
+            c.speak(CreatureEmote::Cook, false, ctx.room, rng, events);
             c.transition_behavior(
                 CritterBehavior::Roam { patrol_ticks: 60 },
                 ctx.room,
@@ -1154,22 +1326,11 @@ fn step_goblin_tinker(
         return;
     }
 
-    let mut best: Option<(usize, EntityId, SubPos, i32)> = None;
-    for (m_idx, m) in ctx.machines.iter().enumerate() {
-        let mpos = SubPos::tile_center(m.x, m.y);
-        let dist = c.pos.manhattan_dist(mpos);
-        if dist <= 8 * TILE_SUB {
-            let closer = best.is_none_or(|(_, _, _, best_d)| dist < best_d);
-            if closer {
-                best = Some((m_idx, m.id, mpos, dist));
-            }
-        }
-    }
-
-    if let Some((m_idx, mid, mpos, dist)) = best {
+    if let Some((m_idx, mid, mpos, dist)) = find_tinker_target_machine(ctx.machines, c.pos) {
         if dist <= TILE_SUB {
             summary.tampered_machines.push(m_idx);
             c.vel.vx = 0;
+            c.speak(CreatureEmote::Alert, false, ctx.room, rng, events);
             c.transition_behavior(
                 CritterBehavior::TamperMachine {
                     target_id: mid,
@@ -1203,21 +1364,42 @@ fn step_goblin_tinker(
     step_roam(ctx, c, 12, rng, events);
 }
 
+fn find_tinker_target_machine(
+    machines: &[Machine],
+    pos: SubPos,
+) -> Option<(usize, EntityId, SubPos, i32)> {
+    let mut best: Option<(usize, EntityId, SubPos, i32)> = None;
+    for (m_idx, m) in machines.iter().enumerate() {
+        if m.kind == MachineKind::PneumaticLift && is_mid_column_lift(machines, m.x, m.y) {
+            continue;
+        }
+        let mpos = SubPos::tile_center(m.x, m.y);
+        if mpos.y.0.saturating_sub(pos.y.0).saturating_abs() > 2 * TILE_SUB {
+            continue;
+        }
+        let dist = pos.manhattan_dist(mpos);
+        if dist <= 8 * TILE_SUB && best.is_none_or(|(_, _, _, best_d)| dist < best_d) {
+            best = Some((m_idx, m.id, mpos, dist));
+        }
+    }
+    best
+}
+
 fn step_cave_grub(
     ctx: &EcologyContext<'_>,
     c: &mut Critter,
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
 ) {
-    for &(tid, tcaste, tpos, tstunned) in snapshots {
-        if tid == c.id || tstunned {
+    for s in snapshots {
+        if s.id == c.id || s.stunned {
             continue;
         }
-        if faction_relation(Species::CaveGrub, tcaste.species()) == FactionRelation::Prey
-            && c.pos.manhattan_dist(tpos) <= 4 * TILE_SUB
+        if faction_relation(Species::CaveGrub, s.caste.species()) == FactionRelation::Prey
+            && c.pos.manhattan_dist(s.pos) <= 4 * TILE_SUB
         {
-            let away = if c.pos.x.0 >= tpos.x.0 {
+            let away = if c.pos.x.0 >= s.pos.x.0 {
                 Dir::Right
             } else {
                 Dir::Left
@@ -1273,19 +1455,54 @@ fn integrate_critter_physics(
     c: &mut Critter,
     rng: &mut TickRng,
     events: &mut Vec<SimEvent>,
+    summary: &mut EcologyTickSummary,
 ) {
     if matches!(c.behavior, CritterBehavior::JumpOver { .. }) {
-        c.pos.x = SubCoord(c.pos.x.0.saturating_add(c.vel.vx));
-        c.pos.y = SubCoord(c.pos.y.0.saturating_add(c.vel.vy));
-        c.on_ground = false;
+        let cur_row = c.pos.y.to_tile_floor();
+        let next_x = c.pos.x.0.saturating_add(c.vel.vx);
+        let next_col = SubCoord(next_x).to_tile_floor();
+        if !ctx.grid.is_solid_i32(next_col, cur_row) {
+            c.pos.x = SubCoord(next_x);
+        }
+        let final_col = c.pos.x.to_tile_floor();
+        let next_y = c.pos.y.0.saturating_add(c.vel.vy);
+        let cand_row = SubCoord(next_y).to_tile_floor();
+        if c.vel.vy <= 0 && ctx.grid.is_solid_i32(final_col, cand_row) {
+            c.pos.y = SubCoord::from_tiles(cand_row.saturating_add(1));
+            c.on_ground = true;
+        } else if !ctx.grid.is_solid_i32(final_col, cand_row) {
+            c.pos.y = SubCoord(next_y);
+            c.on_ground = false;
+        }
         return;
     }
 
+    let cur_col = c.pos.x.to_tile_floor();
+    let tile_y = c.pos.y.to_tile_floor();
     let next_x = c.pos.x.0.saturating_add(c.vel.vx);
     let tile_x = SubCoord(next_x).to_tile_floor();
-    let tile_y = c.pos.y.to_tile_floor();
+    let ledge_ahead = c.on_ground
+        && c.vel.vx != 0
+        && tile_x != cur_col
+        && !matches!(
+            c.behavior,
+            CritterBehavior::Charge { .. }
+                | CritterBehavior::Flee { .. }
+                | CritterBehavior::StunnedRagdoll { .. }
+                | CritterBehavior::JumpOver { .. }
+        )
+        && !ctx.grid.is_solid_i32(tile_x, tile_y - 1)
+        && !ctx.grid.is_platform_i32(tile_x, tile_y - 1);
+
     if ctx.grid.is_solid_i32(tile_x, tile_y) {
         if matches!(c.behavior, CritterBehavior::Charge { .. }) {
+            if ctx
+                .grid
+                .coord_i32(tile_x, tile_y)
+                .is_some_and(|coord| ctx.grid.get(coord) == Tile::RigHull)
+            {
+                summary.rig_chip_damage = summary.rig_chip_damage.saturating_add(4);
+            }
             c.vel = SubVel { vx: 0, vy: 16 };
             c.transition_behavior(
                 CritterBehavior::StunnedRagdoll {
@@ -1304,6 +1521,9 @@ fn integrate_critter_physics(
             c.facing = c.facing.flip();
             c.vel.vx = 0;
         }
+    } else if ledge_ahead {
+        c.facing = c.facing.flip();
+        c.vel.vx = 0;
     } else {
         c.pos.x = SubCoord(next_x);
     }
@@ -1353,20 +1573,20 @@ fn tick_burrows(
 }
 
 fn find_nearest_species_x(
-    snapshots: &[(EntityId, Caste, SubPos, bool)],
+    snapshots: &[CritterSnapshot],
     self_id: EntityId,
     pos: SubPos,
     species: Species,
     max_dist: i32,
 ) -> Option<i32> {
     let mut best: Option<(i32, i32)> = None;
-    for &(id, caste, other_pos, stunned) in snapshots {
-        if id == self_id || stunned || caste.species() != species {
+    for s in snapshots {
+        if s.id == self_id || s.stunned || s.caste.species() != species {
             continue;
         }
-        let d = pos.manhattan_dist(other_pos);
+        let d = pos.manhattan_dist(s.pos);
         if d <= max_dist && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, other_pos.x.0));
+            best = Some((d, s.pos.x.0));
         }
     }
     best.map(|(_, x)| x)
@@ -1399,6 +1619,7 @@ fn find_nearest_bait(
 fn find_nearest_scavenge(
     items: &[EcologyItemSnapshot],
     pos: SubPos,
+    nest_pos: SubPos,
     max_dist: i32,
 ) -> Option<(usize, RawKind, SubPos)> {
     let mut best: Option<(i32, usize, RawKind, SubPos)> = None;
@@ -1406,6 +1627,9 @@ fn find_nearest_scavenge(
         let ItemKind::Raw(raw @ (RawKind::Ore | RawKind::Flora)) = item.kind else {
             continue;
         };
+        if item.pos.manhattan_dist(nest_pos) <= 2 * TILE_SUB {
+            continue;
+        }
         if item.pos.y.0.saturating_sub(pos.y.0).saturating_abs() > 2 * TILE_SUB {
             continue;
         }
@@ -1415,6 +1639,20 @@ fn find_nearest_scavenge(
         }
     }
     best.map(|(_, idx, raw, p)| (idx, raw, p))
+}
+
+fn is_mid_column_lift(machines: &[Machine], x: u16, y: u16) -> bool {
+    let above = y.checked_add(1).is_some_and(|ny| {
+        machines
+            .iter()
+            .any(|m| m.kind == MachineKind::PneumaticLift && m.occupies(x, ny))
+    });
+    let below = y.checked_sub(1).is_some_and(|ny| {
+        machines
+            .iter()
+            .any(|m| m.kind == MachineKind::PneumaticLift && m.occupies(x, ny))
+    });
+    above && below
 }
 
 fn is_adjacent_to_tile(grid: &TileGrid, pos: SubPos, target: Tile) -> bool {

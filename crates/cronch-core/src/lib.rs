@@ -43,7 +43,7 @@ pub use world::{
     ACTION_REACH_TILES, BUILD_REACH_TILES, COYOTE_TICKS, DOOR_COOLDOWN_TICKS, HeadStack,
     JUMP_BUFFER_TICKS, LAUNCH_SWEET_MAX, LAUNCH_SWEET_MIN, LooseItem, PICKUP_LOCK_TICKS,
     PLAYER_JUMP_CUT_VY, PLAYER_JUMP_VY, PlayerState, RoomOutbox, RoomState, RunPhase,
-    STARTING_BOLTS, SimWorld, within_tile_reach,
+    SPECIALIST_RESPAWN_TICKS, STARTING_BOLTS, SimWorld, within_tile_reach,
 };
 
 #[cfg(test)]
@@ -584,7 +584,7 @@ mod tests {
             brewed |= s
                 .spawned_items
                 .iter()
-                .any(|(k, _)| *k == ItemKind::GoblinBroth);
+                .any(|(k, _, _)| *k == ItemKind::GoblinBroth);
         }
         assert!(brewed);
     }
@@ -734,6 +734,7 @@ mod tests {
                 vel: SubVel { vx: 0, vy: 0 },
                 pickup_lock_ticks: 0,
                 on_ground: true,
+                player_dropped: false,
             });
         world.step(InputFrame::default());
         assert!(
@@ -755,6 +756,7 @@ mod tests {
                 vel: SubVel { vx: 0, vy: 0 },
                 pickup_lock_ticks: 0,
                 on_ground: true,
+                player_dropped: false,
             });
         world.step(InputFrame::default());
         assert!(world.events.iter().any(|ev| matches!(
@@ -1053,6 +1055,7 @@ mod tests {
                 vel: SubVel { vx: 0, vy: 0 },
                 pickup_lock_ticks: 0,
                 on_ground: true,
+                player_dropped: false,
             });
         world.step(InputFrame::default());
         assert_eq!(world.rig.hp, 90);
@@ -1438,6 +1441,7 @@ mod tests {
                 vel: SubVel { vx: 0, vy: 0 },
                 pickup_lock_ticks: 0,
                 on_ground: false,
+                player_dropped: false,
             });
         for _ in 0..15 {
             stable_world.step(InputFrame::default());
@@ -1501,6 +1505,7 @@ mod tests {
                 vel: SubVel { vx: 0, vy: 0 },
                 pickup_lock_ticks: 0,
                 on_ground: true,
+                player_dropped: false,
             });
         let mut fired_lower_breech = false;
         for _ in 0..600 {
@@ -1521,6 +1526,256 @@ mod tests {
         assert!(
             fired_lower_breech,
             "piped item must automate straight to RigInterior lower breech (26, 7)"
+        );
+    }
+
+    #[test]
+    fn live_cavern_ecology_grazes_kicks_ore_brews_broth_and_respects_ledges() {
+        let mut world = start_world(42);
+        let mut slime_grazed = false;
+        let mut beetle_kicked_ore = false;
+        let mut broth_brewed = false;
+        let mut chatter_seen = false;
+        for _ in 0..500 {
+            world.step(InputFrame::default());
+            for ev in world.drain_events() {
+                if matches!(ev, SimEvent::CreatureChatter { .. }) {
+                    chatter_seen = true;
+                }
+            }
+            let cav = world.room(RoomId::CavernWorld);
+            if cav
+                .loose_items
+                .iter()
+                .any(|it| it.kind == ItemKind::Raw(RawKind::Flora) && it.pos.y.to_tile_floor() == 6)
+            {
+                slime_grazed = true;
+            }
+            if cav.loose_items.iter().any(|it| {
+                it.kind == ItemKind::Raw(RawKind::Ore)
+                    && it.pos.y.to_tile_floor() == 6
+                    && it.vel.vx != 0
+            }) {
+                beetle_kicked_ore = true;
+            }
+            if cav
+                .loose_items
+                .iter()
+                .any(|it| it.kind == ItemKind::GoblinBroth)
+            {
+                broth_brewed = true;
+            }
+        }
+        assert!(slime_grazed, "Slimes must graze floor-adjacent FloraPatch");
+        assert!(beetle_kicked_ore, "Beetles must mine and kick Ore backward");
+        assert!(
+            broth_brewed,
+            "GoblinScavenger + GoblinChef must haul and brew GoblinBroth"
+        );
+        assert!(chatter_seen, "Colonies must emit CreatureChatter");
+
+        let tinker = world
+            .room(RoomId::CavernWorld)
+            .critters
+            .iter()
+            .find(|c| c.caste == Caste::GoblinTinker)
+            .expect("GoblinTinker must remain in CavernWorld");
+        assert_eq!(
+            tinker.pos.y.to_tile_floor(),
+            12,
+            "GoblinTinker must turn at ledges instead of falling off x=20 shaft"
+        );
+
+        let swarm_seed = (0..256u64)
+            .find(|&s| CavernArchetype::from_seed(s) == CavernArchetype::SwarmCatacombs)
+            .expect("SwarmCatacombs seed exists");
+        let swarm = SimWorld::new(swarm_seed);
+        let grid = &swarm.room(RoomId::CavernWorld).grid;
+        assert_eq!(grid.get_xy(5, 6), Some(Tile::FloraPatch));
+        assert!(grid.is_solid_i32(16, 11));
+    }
+
+    #[test]
+    fn pacified_slime_shattered_goblin_and_broth_provenance() {
+        let mut world = start_world(42);
+        let cav_idx = RoomId::CavernWorld.index();
+        let slime_id = world.alloc_id();
+        let mut pacified_slime = Critter::new(
+            slime_id,
+            Caste::SlimeGrazer,
+            SubPos::tile_floor_origin(15, 19),
+            SubPos::tile_floor_origin(15, 19),
+        );
+        pacified_slime.behavior = CritterBehavior::Pacified {
+            ticks_remaining: 90,
+        };
+        world.rooms[cav_idx].critters.push(pacified_slime);
+        world.player.pos = SubPos::tile_floor_origin(15, 19);
+        world.step(InputFrame {
+            buttons: InputButtons::SLURP_PRESSED,
+            ..InputFrame::default()
+        });
+        assert!(
+            world
+                .player
+                .head_stack
+                .iter()
+                .any(|it| it == ItemKind::Raw(RawKind::Critter))
+        );
+
+        let gob_id = world.alloc_id();
+        let mut shattered = Critter::new(
+            gob_id,
+            Caste::GoblinScavenger,
+            SubPos::tile_floor_origin(29, 19),
+            SubPos::tile_floor_origin(29, 19),
+        );
+        shattered.morale_shatter_ticks = 120;
+        shattered.behavior = CritterBehavior::Flee {
+            away_dir: Dir::Left,
+            ticks: 120,
+        };
+        world.rooms[cav_idx].critters.push(shattered);
+        let start_x = shattered.pos.x.0;
+        world.step(InputFrame::default());
+        let moved = world.rooms[cav_idx]
+            .critters
+            .iter()
+            .find(|c| c.id == gob_id)
+            .expect("shattered goblin remains on belt");
+        assert!(
+            moved.pos.x.0 > start_x - 18,
+            "Conveyor must pull morale-shattered goblins"
+        );
+
+        world.player.head_stack.pop();
+        let broth_id = world.alloc_id();
+        world.rooms[cav_idx].loose_items.push(LooseItem {
+            id: broth_id,
+            kind: ItemKind::GoblinBroth,
+            pos: SubPos::tile_floor_origin(14, 19),
+            vel: SubVel { vx: 0, vy: 0 },
+            pickup_lock_ticks: 0,
+            on_ground: true,
+            player_dropped: false,
+        });
+        world.step(InputFrame {
+            buttons: InputButtons::SLURP_PRESSED,
+            ..InputFrame::default()
+        });
+        assert!(world.drain_events().into_iter().any(|ev| matches!(
+            ev,
+            SimEvent::ItemScooped {
+                item: ItemKind::GoblinBroth,
+                from_player_drop: false,
+                ..
+            }
+        )));
+        world.step(InputFrame {
+            buttons: InputButtons::THROW_PRESSED,
+            aim_tile: Some((14, 19)),
+            ..InputFrame::default()
+        });
+        world.step(InputFrame {
+            buttons: InputButtons::SLURP_PRESSED,
+            ..InputFrame::default()
+        });
+        assert!(world.drain_events().into_iter().any(|ev| matches!(
+            ev,
+            SimEvent::ItemScooped {
+                item: ItemKind::GoblinBroth,
+                from_player_drop: true,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn warchief_single_disruption_specialist_respawn_and_player_polish() {
+        let mut world = start_world(42);
+        let cav_idx = RoomId::CavernWorld.index();
+        let mut leader_events = 0usize;
+        let warchief_pos = world.rooms[cav_idx]
+            .critters
+            .iter()
+            .find(|c| c.caste == Caste::GoblinWarchief)
+            .expect("Warchief present")
+            .pos;
+        world.player.pos = warchief_pos;
+        world.step(InputFrame {
+            buttons: InputButtons::CHOMP_PRESSED,
+            aim_tile: Some((
+                u16::try_from(warchief_pos.x.to_tile_floor()).unwrap(),
+                u16::try_from(warchief_pos.y.to_tile_floor()).unwrap(),
+            )),
+            ..InputFrame::default()
+        });
+        leader_events += world
+            .drain_events()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::LeaderDisrupted {
+                        caste: Caste::GoblinWarchief,
+                        ..
+                    }
+                )
+            })
+            .count();
+        world.step(InputFrame {
+            buttons: InputButtons::SLURP_PRESSED,
+            ..InputFrame::default()
+        });
+        leader_events += world
+            .drain_events()
+            .into_iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::LeaderDisrupted {
+                        caste: Caste::GoblinWarchief,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(leader_events, 1, "Bonk + slurp must not double-disrupt");
+
+        assert!(
+            !world.rooms[cav_idx]
+                .critters
+                .iter()
+                .any(|c| c.caste == Caste::GoblinWarchief)
+        );
+        world.dreadnought.armor = 0;
+        world.dreadnought.hp = 1;
+        world.projectiles.push(make_projectile(
+            999,
+            ProjectileOwner::Player,
+            Some(ShellKind::CragSlug),
+            54,
+            2,
+            25,
+        ));
+        world.step(InputFrame::default());
+        assert!(
+            world.rooms[cav_idx]
+                .critters
+                .iter()
+                .any(|c| c.caste == Caste::GoblinWarchief),
+            "Missing colony specialists must respawn on wave clear"
+        );
+
+        world.player.launch_dash_ticks = 1;
+        world.player.launch_sweet_spot = true;
+        world.player.head_stack = HeadStack::new();
+        world.player.pos = SubPos::tile_floor_origin(29, 19);
+        world.step(InputFrame::default());
+        assert!(!world.player.launch_sweet_spot);
+        assert!(
+            world.player.head_stack.is_empty(),
+            "Passive auto-pickup must not steal items riding conveyors"
         );
     }
 }

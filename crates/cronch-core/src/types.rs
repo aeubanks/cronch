@@ -352,6 +352,7 @@ pub enum SimEvent {
     ItemScooped {
         room: RoomId,
         item: ItemKind,
+        from_player_drop: bool,
     },
     Overclocked {
         room: RoomId,

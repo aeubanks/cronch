@@ -11,9 +11,9 @@ Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` neve
 
 - **Deterministic 60 Hz fixed-step core**: All positions and velocities use fixed-point integer sub-tile coordinates with zero floating-point math, zero `HashMap`/`HashSet` iteration, and a seeded PRNG. Identical seed and input streams produce identical state transitions and events.
 - **3-Room `RoomId` layout**: World state is partitioned into three distinct spatial rooms addressed by `RoomId`, keeping room-local geometry, entities, and transitions explicit and bounded.
-- **3-Species living colony**: Three subterranean critter species operate with distinct caste and leader behaviors that interact with harvesting, processing, and siege combat.
+- **Living subterranean ecology**: Four subterranean species (`GlowSlime`, `ArmoredBeetle`, `RivalGoblin`, and ambient `CaveGrub`) span ten castes across three leader-led colonies plus ambient fauna, interacting with harvesting, factory machines, and siege combat.
 - **3-Dreadnought gauntlet and Endless mode**: Rival encounters advance sequentially through three escalating dreadnoughts while factory state persists, followed by Endless scaling after the gauntlet clears.
-- **Construct-valid domain types**: Coordinates, entity identifiers, active hit points, recipes, and phase transitions use private fields, `NonZero*` types, and exhaustive enums so illegal states cannot be constructed.
+- **Domain invariants**: Validated coordinates (`TileCoord`), bounded carry stack (`HeadStack`), bitset collections (`RelicSet`, `AffixSet`), `TickRng`, `NonZeroU16` wave/max-HP/transition values, and exhaustive phase/work enums constrain illegal states, while active positions, identifiers, and current HP (`SubCoord`, `EntityId`, `hp`) use plain integer fields.
 
 ## Art Pipeline & Cross-Platform Targets
 
@@ -22,6 +22,6 @@ Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` neve
 
 ## Codebase Hygiene Gates
 
-- **Zero code comments**: All Rust source files under `crates/` and `src/` must contain zero comments (`//`, `///`, `//!`, `/* ... */`), enforced deterministically by `.design-checks.sh`.
+- **Zero code comments**: All Rust source files under `crates/` must contain zero comments (`//`, `///`, `//!`, `/* ... */`), enforced deterministically by `.design-checks.sh`.
 - **Workspace lint baseline**: `unsafe_code = "forbid"`, `unused = "deny"`, Clippy `all = "deny"`, `pedantic = "warn"`, and `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro` denied in production code (test-only allowances configured in `clippy.toml`).
 - **Asset integrity**: `.design-checks.sh` validates every `assets/sprites/*.png` file for a valid PNG signature, `IHDR` header, and non-zero dimensions alongside `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
