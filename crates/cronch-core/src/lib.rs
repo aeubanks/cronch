@@ -40,9 +40,10 @@ pub use types::{
     SubCoord, SubPos, SubVel, TICK_HZ, TILE_SUB, TickRng, nz_u8, nz_u16, nz_u64,
 };
 pub use world::{
-    COYOTE_TICKS, DOOR_COOLDOWN_TICKS, HeadStack, JUMP_BUFFER_TICKS, LAUNCH_SWEET_MAX,
-    LAUNCH_SWEET_MIN, LooseItem, PICKUP_LOCK_TICKS, PlayerState, RoomOutbox, RoomState, RunPhase,
-    STARTING_BOLTS, SimWorld,
+    ACTION_REACH_TILES, BUILD_REACH_TILES, COYOTE_TICKS, DOOR_COOLDOWN_TICKS, HeadStack,
+    JUMP_BUFFER_TICKS, LAUNCH_SWEET_MAX, LAUNCH_SWEET_MIN, LooseItem, PICKUP_LOCK_TICKS,
+    PLAYER_JUMP_CUT_VY, PLAYER_JUMP_VY, PlayerState, RoomOutbox, RoomState, RunPhase,
+    STARTING_BOLTS, SimWorld, within_tile_reach,
 };
 
 #[cfg(test)]
@@ -1151,5 +1152,375 @@ mod tests {
         assert_eq!(stack.len(), 4);
         assert_eq!(stack.pop(), Some(ItemKind::GoblinBroth));
         assert_eq!(stack.len(), 3);
+    }
+
+    #[test]
+    fn end_to_end_drill_conveyor_press_hopper_damages_boss() {
+        let mut world = start_world(42);
+        let initial_boss_hp = world.dreadnought.hp;
+        let initial_boss_armor = world.dreadnought.armor;
+        let cav = &mut world.rooms[RoomId::CavernWorld.index()];
+        cav.loose_items.clear();
+        cav.grid.set_xy(21, 19, Tile::OreSeam);
+        cav.grid.set_xy(21, 20, Tile::OreSeam);
+        let drill_a = world.alloc_id();
+        let drill_b = world.alloc_id();
+        let conv_a = world.alloc_id();
+        let conv_b = world.alloc_id();
+        let conv_c = world.alloc_id();
+        let cav = &mut world.rooms[RoomId::CavernWorld.index()];
+        cav.machines.push(Machine::new(
+            drill_a,
+            MachineKind::AutoDrill,
+            22,
+            19,
+            Dir::Right,
+        ));
+        cav.machines.push(Machine::new(
+            drill_b,
+            MachineKind::AutoDrill,
+            22,
+            20,
+            Dir::Right,
+        ));
+        for (id, x) in [(conv_a, 23), (conv_b, 24), (conv_c, 25)] {
+            cav.machines
+                .push(Machine::new(id, MachineKind::Conveyor, x, 19, Dir::Right));
+        }
+
+        let mut pressed = false;
+        let mut fired = false;
+        let mut damaged = false;
+        for t in 0..800u16 {
+            let input = if t == 0 {
+                InputFrame {
+                    buttons: InputButtons::CHOMP_PRESSED,
+                    aim_tile: Some((22, 19)),
+                    ..InputFrame::default()
+                }
+            } else if t < 120 {
+                InputFrame {
+                    move_x: 1,
+                    ..InputFrame::default()
+                }
+            } else {
+                InputFrame::default()
+            };
+            world.step(input);
+            for ev in world.drain_events() {
+                if matches!(
+                    ev,
+                    SimEvent::CronchPressed {
+                        shell: ShellKind::CragSlug,
+                        ..
+                    }
+                ) {
+                    pressed = true;
+                } else if matches!(
+                    ev,
+                    SimEvent::ShellFired {
+                        shell: ShellKind::CragSlug,
+                        from_breech: false,
+                    }
+                ) {
+                    fired = true;
+                } else if matches!(ev, SimEvent::DreadnoughtDamaged { .. }) {
+                    damaged = true;
+                }
+            }
+            if damaged {
+                break;
+            }
+        }
+        assert!(pressed, "drill -> conveyor -> press must stamp CragSlug");
+        assert!(fired, "conveyor -> hopper must fire CragSlug");
+        assert!(damaged, "fired CragSlug must cross chasm and damage boss");
+        assert!(
+            world.dreadnought.hp < initial_boss_hp || world.dreadnought.armor < initial_boss_armor
+        );
+    }
+
+    #[test]
+    fn mortar_rain_hits_rig_and_chasm_drop_misses_and_flak_scales_linearly() {
+        let mut world = start_world(77);
+        world.dreadnought.affixes = AffixSet::empty();
+        world
+            .dreadnought
+            .affixes
+            .insert(DreadnoughtAffix::MortarRain);
+        world.dreadnought.attack_timer = 1;
+        world.dreadnought.attack_index = 2;
+        world.rooms[RoomId::CavernWorld.index()].loose_items.clear();
+
+        let start_hp = world.rig.hp;
+        let mut mortar_hit = false;
+        for _ in 0..90 {
+            world.step(InputFrame::default());
+            if world
+                .drain_events()
+                .into_iter()
+                .any(|ev| matches!(ev, SimEvent::RigDamaged { amount: 8, .. }))
+            {
+                mortar_hit = true;
+                break;
+            }
+        }
+        assert!(mortar_hit && world.rig.hp < start_hp);
+
+        let hp_before_chasm_drop = world.rig.hp;
+        let short_id = world.alloc_id();
+        world.projectiles.push(Projectile {
+            id: short_id,
+            owner: ProjectileOwner::Rival,
+            shell: None,
+            pos: SubPos::tile_center(48, 22),
+            vel: SubVel { vx: 0, vy: -8 },
+            flight: FlightMode::Ballistic,
+            clash_power: 1,
+            damage: 8,
+            pierce_cp1_ready: false,
+            split_pending: false,
+            deflected: false,
+            boarding: BoardingPayload::None,
+        });
+        for _ in 0..40 {
+            world.step(InputFrame::default());
+        }
+        assert_eq!(world.rig.hp, hp_before_chasm_drop);
+
+        let mut relics = RelicSet::empty();
+        relics.insert(RelicKind::ClusterFlak);
+        relics.insert(RelicKind::CrackedMagmaBelts);
+        relics.insert(RelicKind::CrackedGlassCannon);
+        let mut flak = vec![make_projectile(
+            901,
+            ProjectileOwner::Player,
+            Some(ShellKind::FlakHopper),
+            48,
+            2,
+            10,
+        )];
+        flak[0].pos.x = SubCoord(CHASM_MID_X);
+        let mut nid = 950;
+        split_flak_projectiles(&mut flak, relics, &mut nid);
+        assert_eq!(flak.len(), 5);
+        let volley_sum: u16 = flak.iter().map(|p| p.damage).sum();
+        assert_eq!(volley_sum, 84);
+
+        let mut pod_world = start_world(77);
+        pod_world.dreadnought.affixes = AffixSet::empty();
+        pod_world.dreadnought.attack_timer = 1;
+        pod_world.dreadnought.attack_index = 2;
+        pod_world.rooms[RoomId::CavernWorld.index()]
+            .loose_items
+            .clear();
+        pod_world.step(InputFrame::default());
+        assert!(
+            pod_world
+                .projectiles
+                .iter()
+                .any(|p| !matches!(p.boarding, BoardingPayload::None))
+        );
+        let slug_id = pod_world.alloc_id();
+        pod_world.projectiles.push(make_projectile(
+            slug_id.0,
+            ProjectileOwner::Player,
+            Some(ShellKind::CragSlug),
+            42,
+            2,
+            25,
+        ));
+        let mut clashed = false;
+        for _ in 0..60 {
+            pod_world.step(InputFrame::default());
+            if pod_world
+                .drain_events()
+                .into_iter()
+                .any(|ev| matches!(ev, SimEvent::ShellClashed { .. }))
+            {
+                clashed = true;
+                break;
+            }
+        }
+        assert!(
+            clashed,
+            "BoardingPod must remain within interceptable clash height"
+        );
+    }
+
+    #[test]
+    fn movement_lift_descent_chasm_rescue_and_seam_drop() {
+        let mut world = start_world(42);
+        let start_y = world.player.pos.y.0;
+        let mut peak_y = start_y;
+        for t in 0..40u8 {
+            let buttons = if t == 0 {
+                InputButtons::JUMP_PRESSED.with(InputButtons::JUMP_HELD)
+            } else {
+                InputButtons::JUMP_HELD
+            };
+            world.step(InputFrame {
+                buttons,
+                ..InputFrame::default()
+            });
+            peak_y = peak_y.max(world.player.pos.y.0);
+        }
+        assert!(peak_y - start_y >= 2 * crate::TILE_SUB + crate::TILE_SUB / 2);
+
+        world.player.pos = SubPos::tile_floor_origin(20, 19);
+        world.player.vel = SubVel { vx: 0, vy: 0 };
+        for _ in 0..35 {
+            world.step(InputFrame {
+                buttons: InputButtons::HOLD_DOWN,
+                ..InputFrame::default()
+            });
+        }
+        assert!(world.player.pos.y.to_tile_floor() < 16);
+
+        world.player.pos = SubPos::tile_floor_origin(46, 2);
+        world.player.vel = SubVel { vx: 0, vy: -32 };
+        world.step(InputFrame::default());
+        assert_eq!(world.player.pos.x.to_tile_floor(), 35);
+        assert_eq!(world.player.pos.y.to_tile_floor(), 26);
+        assert_eq!(world.player.daze_ticks, 30);
+
+        let cav = &mut world.rooms[RoomId::CavernWorld.index()];
+        cav.loose_items.clear();
+        cav.grid.set_xy(15, 19, Tile::OreSeam);
+        world.player.pos = SubPos::tile_floor_origin(13, 19);
+        world.player.vel = SubVel { vx: 0, vy: 0 };
+        world.player.facing = Dir::Right;
+        world.step(InputFrame {
+            buttons: InputButtons::CHOMP_PRESSED,
+            aim_tile: Some((15, 19)),
+            ..InputFrame::default()
+        });
+        let cav_room = world.room(RoomId::CavernWorld);
+        assert_eq!(cav_room.loose_items.len(), 1);
+        let dropped = &cav_room.loose_items[0];
+        assert_eq!(dropped.pos.x.to_tile_floor(), 14);
+        assert_eq!(dropped.pos.y.to_tile_floor(), 19);
+        assert!(
+            !cav_room
+                .grid
+                .is_solid_i32(dropped.pos.x.to_tile_floor(), dropped.pos.y.to_tile_floor())
+        );
+
+        let mut walled_grid = TileGrid::new(RIG_INTERIOR_DIMS, Tile::Empty);
+        walled_grid.set_xy(5, 5, Tile::OreSeam);
+        walled_grid.set_xy(7, 5, Tile::Bedrock);
+        let drill_blocked_right =
+            Machine::new(EntityId(1), MachineKind::AutoDrill, 6, 5, Dir::Right);
+        assert_eq!(
+            drill_blocked_right.safe_eject_tile(&walled_grid),
+            (6, 6, None)
+        );
+        walled_grid.set_xy(7, 5, Tile::Empty);
+        assert_eq!(
+            drill_blocked_right.safe_eject_tile(&walled_grid),
+            (7, 5, Some(Dir::Right))
+        );
+    }
+
+    #[test]
+    fn grounded_items_reach_guards_and_rig_interior_lower_breech() {
+        let mut stable_world = start_world(42);
+        stable_world.rooms[RoomId::CavernWorld.index()]
+            .loose_items
+            .clear();
+        let item_id = stable_world.alloc_id();
+        stable_world.rooms[RoomId::CavernWorld.index()]
+            .loose_items
+            .push(LooseItem {
+                id: item_id,
+                kind: ItemKind::Raw(RawKind::Ore),
+                pos: SubPos::tile_center(15, 19),
+                vel: SubVel { vx: 0, vy: 0 },
+                pickup_lock_ticks: 0,
+                on_ground: false,
+            });
+        for _ in 0..15 {
+            stable_world.step(InputFrame::default());
+        }
+        for _ in 0..15 {
+            stable_world.step(InputFrame::default());
+            let it = &stable_world.rooms[RoomId::CavernWorld.index()].loose_items[0];
+            assert!(
+                it.on_ground,
+                "grounded item must stay on ground without bouncing"
+            );
+            assert_eq!(it.pos.y.0, 19 * crate::TILE_SUB);
+        }
+
+        let bolts_before = stable_world.bolts;
+        stable_world.step(InputFrame {
+            build_action: Some(BuildSelection::Machine(MachineKind::AutoDrill)),
+            aim_tile: Some((12, 30)),
+            ..InputFrame::default()
+        });
+        assert_eq!(stable_world.bolts, bolts_before);
+
+        stable_world.player.pos = SubPos::tile_floor_origin(31, 19);
+        stable_world.player.facing = Dir::Left;
+        let cap = stable_world.head_stack_cap();
+        assert!(
+            stable_world
+                .player
+                .head_stack
+                .push(ItemKind::Raw(RawKind::Ore), cap)
+        );
+        let loose_before = stable_world.rooms[RoomId::CavernWorld.index()]
+            .loose_items
+            .len();
+        stable_world.step(InputFrame {
+            buttons: InputButtons::THROW_PRESSED,
+            aim_tile: Some((29, 19)),
+            ..InputFrame::default()
+        });
+        assert!(
+            stable_world.rooms[RoomId::CavernWorld.index()]
+                .loose_items
+                .len()
+                > loose_before
+        );
+
+        let mut rig_world = start_world(99);
+        for x in 2..=25u16 {
+            let cid = rig_world.alloc_id();
+            rig_world.rooms[RoomId::RigInterior.index()]
+                .machines
+                .push(Machine::new(cid, MachineKind::Conveyor, x, 7, Dir::Right));
+        }
+        let raw_id = rig_world.alloc_id();
+        rig_world.rooms[RoomId::CavernWorld.index()]
+            .loose_items
+            .push(LooseItem {
+                id: raw_id,
+                kind: ItemKind::Raw(RawKind::Ore),
+                pos: SubPos::tile_center(33, 19),
+                vel: SubVel { vx: 0, vy: 0 },
+                pickup_lock_ticks: 0,
+                on_ground: true,
+            });
+        let mut fired_lower_breech = false;
+        for _ in 0..600 {
+            rig_world.step(InputFrame::default());
+            if rig_world.drain_events().into_iter().any(|ev| {
+                matches!(
+                    ev,
+                    SimEvent::ShellFired {
+                        shell: ShellKind::JunkClod,
+                        from_breech: true
+                    }
+                )
+            }) {
+                fired_lower_breech = true;
+                break;
+            }
+        }
+        assert!(
+            fired_lower_breech,
+            "piped item must automate straight to RigInterior lower breech (26, 7)"
+        );
     }
 }

@@ -163,12 +163,31 @@ impl Machine {
     }
 
     #[must_use]
-    pub const fn eject_tile(&self) -> (u16, u16) {
-        let (w, _) = self.kind.footprint();
-        match self.dir {
-            Dir::Right => (self.x.saturating_add(w as u16), self.y),
-            Dir::Left => (self.x.saturating_sub(1), self.y),
+    pub fn safe_eject_tile(&self, grid: &TileGrid) -> (u16, u16, Option<Dir>) {
+        let (w, h) = self.kind.footprint();
+        let x0 = i32::from(self.x);
+        let y0 = i32::from(self.y);
+        let w_i32 = i32::from(w);
+        let h_i32 = i32::from(h);
+        let right_x = x0.saturating_add(w_i32);
+        let left_x = x0.saturating_sub(1);
+        let (primary_x, opposite_x) = match self.dir {
+            Dir::Right => (right_x, left_x),
+            Dir::Left => (left_x, right_x),
+        };
+        let candidates = [
+            (primary_x, y0, Some(self.dir)),
+            (opposite_x, y0, Some(self.dir.flip())),
+            (x0, y0.saturating_add(h_i32), None),
+        ];
+        for (cx, cy, dir) in candidates {
+            if let Some(coord) = grid.coord_i32(cx, cy)
+                && !grid.get(coord).is_solid()
+            {
+                return (coord.x(), coord.y(), dir);
+            }
         }
+        (self.x, self.y, None)
     }
 }
 
@@ -353,7 +372,7 @@ pub struct MachineSpawn {
     pub item: ItemKind,
     pub x: u16,
     pub y: u16,
-    pub dir: Dir,
+    pub dir: Option<Dir>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -386,7 +405,7 @@ pub fn tick_machines(
                 tick_auto_drill(m, grid, relics, is_overclocked, &mut summary);
             }
             MachineKind::CronchPress => {
-                tick_cronch_press(room, m, relics, is_overclocked, &mut summary, events);
+                tick_cronch_press(room, grid, m, relics, is_overclocked, &mut summary, events);
             }
             MachineKind::Conveyor | MachineKind::PneumaticLift => {}
         }
@@ -423,11 +442,12 @@ fn tick_auto_drill(
                 }
             }
             if ticks_remaining <= 1 {
+                let (ex, ey, eject_dir) = m.safe_eject_tile(grid);
                 summary.spawns.push(MachineSpawn {
                     item: ItemKind::Raw(seam),
-                    x: m.x,
-                    y: m.y,
-                    dir: m.dir,
+                    x: ex,
+                    y: ey,
+                    dir: eject_dir,
                 });
                 if relics.has(RelicKind::FrackingDrills) {
                     summary.bonus_bolts = summary.bonus_bolts.saturating_add(1);
@@ -448,6 +468,7 @@ fn tick_auto_drill(
 
 fn tick_cronch_press(
     room: RoomId,
+    grid: &TileGrid,
     m: &mut Machine,
     relics: RelicSet,
     is_overclocked: bool,
@@ -471,19 +492,19 @@ fn tick_cronch_press(
             m.press_completions = m.press_completions.saturating_add(1);
             let twin_bonus =
                 relics.has(RelicKind::TwinStamp) && m.press_completions.is_multiple_of(2);
-            let (ex, ey) = m.eject_tile();
+            let (ex, ey, eject_dir) = m.safe_eject_tile(grid);
             summary.spawns.push(MachineSpawn {
                 item: ItemKind::Shell(shell),
                 x: ex,
                 y: ey,
-                dir: m.dir,
+                dir: eject_dir,
             });
             if twin_bonus {
                 summary.spawns.push(MachineSpawn {
                     item: ItemKind::Shell(shell),
                     x: ex,
                     y: ey,
-                    dir: m.dir,
+                    dir: eject_dir,
                 });
             }
             if relics.has(RelicKind::VampiricPress)

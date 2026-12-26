@@ -1385,6 +1385,9 @@ fn find_nearest_bait(
         ) {
             continue;
         }
+        if item.pos.y.0.saturating_sub(pos.y.0).saturating_abs() > 2 * TILE_SUB {
+            continue;
+        }
         let d = pos.manhattan_dist(item.pos);
         if d <= max_dist && best.is_none_or(|(bd, _, _)| d < bd) {
             best = Some((d, item.index, item.pos));
@@ -1403,6 +1406,9 @@ fn find_nearest_scavenge(
         let ItemKind::Raw(raw @ (RawKind::Ore | RawKind::Flora)) = item.kind else {
             continue;
         };
+        if item.pos.y.0.saturating_sub(pos.y.0).saturating_abs() > 2 * TILE_SUB {
+            continue;
+        }
         let d = pos.manhattan_dist(item.pos);
         if d <= max_dist && best.is_none_or(|(bd, _, _, _)| d < bd) {
             best = Some((d, item.index, raw, item.pos));

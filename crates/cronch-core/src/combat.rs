@@ -612,7 +612,7 @@ fn fire_dreadnought_attack(
             RivalShotSpec {
                 clash_power: 1,
                 damage: 8,
-                vel: SubVel { vx: -24, vy: 42 },
+                vel: SubVel { vx: -76, vy: 108 },
                 flight: FlightMode::Ballistic,
                 boarding: BoardingPayload::None,
             },
@@ -669,7 +669,7 @@ fn spawn_boarding_pod(
         RivalShotSpec {
             clash_power: 1,
             damage: 0,
-            vel: SubVel { vx: -28, vy: 12 },
+            vel: SubVel { vx: -28, vy: 2 },
             flight: FlightMode::Linear,
             boarding: BoardingPayload::Drop {
                 primary,
@@ -714,12 +714,16 @@ pub fn split_flak_projectiles(
             p.split_pending = false;
             p.clash_power = 0;
             let count = relics.flak_shard_count();
-            let shard_dmg = relics.apply_player_shell_damage(10);
+            let count_u16 = u16::from(count).max(1);
+            let total_dmg = relics.apply_player_shell_damage(10u16.saturating_mul(count_u16));
+            let base_dmg = total_dmg / count_u16;
+            let rem_dmg = total_dmg % count_u16;
             let half = i32::from(count) / 2;
             for idx in 0..count {
                 let id = EntityId(*next_entity_id);
                 *next_entity_id = next_entity_id.saturating_add(1);
                 let fan = (i32::from(idx) - half).saturating_mul(6);
+                let shard_dmg = base_dmg.saturating_add(u16::from(u16::from(idx) < rem_dmg));
                 new_shards.push(Projectile {
                     id,
                     owner: ProjectileOwner::Player,

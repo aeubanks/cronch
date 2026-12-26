@@ -1,10 +1,11 @@
 use core::num::NonZeroU16;
 
 use crate::combat::{
-    BattleRigState, BoardingPayload, CHASM_MAX_X, CannonOrder, DreadnoughtState, FlightMode,
-    Projectile, ProjectileOwner, RIG_MUZZLE_POS, WAVE_TRANSITION_TICKS, advance_projectile_motion,
-    apply_dreadnought_damage, dreadnought_defeat_bolts, fire_player_shell, resolve_clashes,
-    spawn_dreadnought, split_flak_projectiles, tick_dreadnought,
+    BattleRigState, BoardingPayload, CHASM_MAX_X, CHASM_MIN_X, CannonOrder, DreadnoughtState,
+    FlightMode, Projectile, ProjectileOwner, RIG_MUZZLE_POS, WAVE_TRANSITION_TICKS,
+    advance_projectile_motion, apply_dreadnought_damage, dreadnought_defeat_bolts,
+    fire_player_shell, resolve_clashes, spawn_dreadnought, split_flak_projectiles,
+    tick_dreadnought,
 };
 use crate::ecology::{
     BURROW_RESPAWN_TICKS, Caste, Critter, CritterBehavior, CritterBurrow, EcologyContext,
@@ -29,11 +30,29 @@ use crate::types::{
 
 pub const COYOTE_TICKS: u8 = 7;
 pub const JUMP_BUFFER_TICKS: u8 = 7;
+pub const PLAYER_JUMP_VY: i32 = 76;
+pub const PLAYER_JUMP_CUT_VY: i32 = 24;
+pub const ACTION_REACH_TILES: i32 = 4;
+pub const BUILD_REACH_TILES: i32 = 6;
 pub const LAUNCH_SWEET_MIN: u8 = 33;
 pub const LAUNCH_SWEET_MAX: u8 = 42;
 pub const PICKUP_LOCK_TICKS: u8 = 21;
 pub const DOOR_COOLDOWN_TICKS: u8 = 10;
 pub const STARTING_BOLTS: u16 = 10;
+
+#[must_use]
+pub const fn within_tile_reach(
+    origin: SubPos,
+    target_x: u16,
+    target_y: u16,
+    max_tiles: i32,
+) -> bool {
+    let px = origin.x.to_tile_floor();
+    let py = origin.y.to_tile_floor();
+    let dx = (target_x as i32).saturating_sub(px).saturating_abs();
+    let dy = (target_y as i32).saturating_sub(py).saturating_abs();
+    dx <= max_tiles && dy <= max_tiles
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPhase {
@@ -416,20 +435,22 @@ impl SimWorld {
         }
 
         if self.player.jump_buffer_ticks > 0 && self.player.coyote_ticks > 0 {
-            self.player.vel.vy = 52;
+            self.player.vel.vy = PLAYER_JUMP_VY;
             self.player.on_ground = false;
             self.player.coyote_ticks = 0;
             self.player.jump_buffer_ticks = 0;
         }
 
         if !input.buttons.has(InputButtons::JUMP_HELD)
-            && self.player.vel.vy > 20
+            && self.player.vel.vy > PLAYER_JUMP_CUT_VY
             && self.player.launch_dash_ticks == 0
         {
-            self.player.vel.vy = 20;
+            self.player.vel.vy = PLAYER_JUMP_CUT_VY;
         }
 
-        if let Some(lift_dir) = on_lift {
+        if let Some(lift_dir) = on_lift
+            && !input.buttons.has(InputButtons::HOLD_DOWN)
+        {
             self.player.vel.vy = self.relics.lift_speed_sub();
             let tx = self.player.pos.x.to_tile_floor();
             let ty = self.player.pos.y.to_tile_floor();
@@ -454,6 +475,17 @@ impl SimWorld {
         }
 
         integrate_player_physics(&self.rooms[room_idx].grid, &mut self.player);
+
+        if self.active_room == RoomId::CavernWorld
+            && self.player.pos.x.0 >= CHASM_MIN_X
+            && self.player.pos.x.0 < CHASM_MAX_X
+            && self.player.pos.y.0 < 2 * TILE_SUB
+        {
+            self.player.pos = SubPos::tile_floor_origin(35, 26);
+            self.player.vel = SubVel { vx: 0, vy: 24 };
+            self.player.on_ground = false;
+            self.player.daze_ticks = 30;
+        }
     }
 
     fn apply_player_horizontal_and_launch(&mut self, input: InputFrame) {
@@ -535,7 +567,11 @@ impl SimWorld {
     fn perform_chomp(&mut self, aim_tile: Option<(u16, u16)>) {
         let room_idx = self.active_room.index();
         let room_id = self.active_room;
-        let (target_x, target_y) = resolve_action_tile(&self.player, aim_tile);
+        let Some((target_x, target_y)) =
+            resolve_action_tile(&self.player, aim_tile, ACTION_REACH_TILES)
+        else {
+            return;
+        };
 
         if let Some(m_idx) = self.rooms[room_idx]
             .machines
@@ -574,12 +610,22 @@ impl SimWorld {
             && let MineResult::Harvested(dropped) = self.rooms[room_idx].grid.mine_tile(coord)
         {
             if let Some(item_kind) = dropped {
+                let (drop_x, drop_y) = if self.rooms[room_idx].grid.get(coord).is_solid() {
+                    nearest_open_drop_tile(
+                        &self.rooms[room_idx].grid,
+                        target_x,
+                        target_y,
+                        self.player.pos,
+                    )
+                } else {
+                    (target_x, target_y)
+                };
                 let id = self.alloc_id();
                 self.rooms[room_idx].loose_items.push(LooseItem {
                     id,
                     kind: item_kind,
-                    pos: SubPos::tile_center(target_x, target_y),
-                    vel: SubVel { vx: 0, vy: 16 },
+                    pos: SubPos::tile_center(drop_x, drop_y),
+                    vel: SubVel { vx: 0, vy: 12 },
                     pickup_lock_ticks: 0,
                     on_ground: false,
                 });
@@ -650,55 +696,77 @@ impl SimWorld {
         };
         let room_idx = self.active_room.index();
         let ppos = self.player.pos;
-        let (ax, ay) = resolve_action_tile(&self.player, aim_tile);
-        let aim_pos = SubPos::tile_center(ax, ay);
 
-        if let Some(raw) = press_ingredient_for_item(item)
-            && let Some(press) = self.rooms[room_idx].machines.iter_mut().find(|m| {
-                m.can_ingest_raw()
-                    && (SubPos::tile_center(m.x, m.y).manhattan_dist(ppos) <= 3 * TILE_SUB
-                        || SubPos::tile_center(m.x, m.y).manhattan_dist(aim_pos) <= 2 * TILE_SUB)
-            })
-            && press.ingest_raw(raw, self.relics)
-        {
-            return;
-        }
+        if let Some((ax, ay)) = resolve_action_tile(&self.player, aim_tile, ACTION_REACH_TILES) {
+            let aim_pos = SubPos::tile_center(ax, ay);
 
-        if let Some(tile) = find_nearby_deposit_tile(&self.rooms[room_idx].grid, ppos, aim_pos) {
-            match tile {
-                Tile::IntakeHopper => {
-                    route_intake_hopper(item, outbox);
-                    return;
+            if let Some(raw) = press_ingredient_for_item(item)
+                && let Some(press) = self.rooms[room_idx].machines.iter_mut().find(|m| {
+                    let press_center = SubPos {
+                        x: SubCoord(
+                            i32::from(m.x)
+                                .saturating_mul(TILE_SUB)
+                                .saturating_add(TILE_SUB),
+                        ),
+                        y: SubCoord(
+                            i32::from(m.y)
+                                .saturating_mul(TILE_SUB)
+                                .saturating_add(TILE_SUB),
+                        ),
+                    };
+                    m.can_ingest_raw() && press_center.manhattan_dist(aim_pos) <= 2 * TILE_SUB
+                })
+                && press.ingest_raw(raw, self.relics)
+            {
+                return;
+            }
+
+            if let Some(tile) = find_nearby_deposit_tile(&self.rooms[room_idx].grid, aim_pos) {
+                match tile {
+                    Tile::IntakeHopper => {
+                        route_intake_hopper(item, outbox);
+                        return;
+                    }
+                    Tile::CannonBreech => {
+                        outbox.cannon_orders.push(CannonOrder {
+                            shell: breech_shell_for_item(item),
+                            from_breech: true,
+                        });
+                        return;
+                    }
+                    Tile::Empty
+                    | Tile::Bedrock
+                    | Tile::Loam { .. }
+                    | Tile::Basalt { .. }
+                    | Tile::OreSeam
+                    | Tile::FloraPatch
+                    | Tile::Scaffold
+                    | Tile::RigHull
+                    | Tile::FeedPipe => {}
                 }
-                Tile::CannonBreech => {
-                    outbox.cannon_orders.push(CannonOrder {
-                        shell: breech_shell_for_item(item),
-                        from_breech: true,
-                    });
-                    return;
-                }
-                Tile::Empty
-                | Tile::Bedrock
-                | Tile::Loam { .. }
-                | Tile::Basalt { .. }
-                | Tile::OreSeam
-                | Tile::FloraPatch
-                | Tile::Scaffold
-                | Tile::RigHull
-                | Tile::FeedPipe => {}
             }
         }
+
+        let throw_dir = if let Some((ax, _)) = aim_tile {
+            match i32::from(ax).cmp(&ppos.x.to_tile_floor()) {
+                core::cmp::Ordering::Less => Dir::Left,
+                core::cmp::Ordering::Greater => Dir::Right,
+                core::cmp::Ordering::Equal => self.player.facing,
+            }
+        } else {
+            self.player.facing
+        };
 
         let id = self.alloc_id();
         self.rooms[room_idx].loose_items.push(LooseItem {
             id,
             kind: item,
             pos: SubPos {
-                x: SubCoord(ppos.x.0.saturating_add(self.player.facing.sign() * 96)),
+                x: SubCoord(ppos.x.0.saturating_add(throw_dir.sign() * 96)),
                 y: SubCoord(ppos.y.0.saturating_add(TILE_SUB / 2)),
             },
             vel: SubVel {
-                vx: self.player.facing.sign().saturating_mul(24),
+                vx: throw_dir.sign().saturating_mul(24),
                 vy: 24,
             },
             pickup_lock_ticks: PICKUP_LOCK_TICKS,
@@ -709,7 +777,9 @@ impl SimWorld {
     fn perform_build_action(&mut self, action: BuildSelection, aim_tile: Option<(u16, u16)>) {
         let room_idx = self.active_room.index();
         let room_id = self.active_room;
-        let (tx, ty) = resolve_action_tile(&self.player, aim_tile);
+        let Some((tx, ty)) = resolve_action_tile(&self.player, aim_tile, BUILD_REACH_TILES) else {
+            return;
+        };
 
         match action {
             BuildSelection::Machine(kind) => {
@@ -912,7 +982,7 @@ impl SimWorld {
         for p in &mut self.projectiles {
             if p.owner == ProjectileOwner::Rival
                 && p.clash_power <= 2
-                && p.pos.manhattan_dist(ppos) <= 2 * TILE_SUB
+                && p.pos.manhattan_dist(ppos) <= 2 * TILE_SUB + TILE_SUB / 2
             {
                 let cp = if bunt { 3 } else { 2 };
                 let damage = if bunt { 40 } else { 20 };
@@ -959,10 +1029,11 @@ impl SimWorld {
                     }
                 }
                 ProjectileOwner::Rival => {
-                    let hit_rig = p.pos.x.0 <= RIG_MUZZLE_POS.x.0;
+                    let hit_rig = p.flight == FlightMode::Linear && p.pos.x.0 <= RIG_MUZZLE_POS.x.0;
                     let hit_deck = p.flight == FlightMode::Ballistic
-                        && p.pos.x.0 < CHASM_MAX_X
-                        && p.pos.y.0 <= 19 * TILE_SUB;
+                        && p.pos.x.0 <= CHASM_MIN_X
+                        && (p.pos.y.0 <= 19 * TILE_SUB
+                            || (p.pos.x.0 >= 33 * TILE_SUB && p.pos.y.0 <= 25 * TILE_SUB));
                     if hit_rig || hit_deck {
                         match p.boarding {
                             BoardingPayload::Drop {
@@ -1076,7 +1147,7 @@ fn tick_room(room: &mut RoomState, player_pos: Option<SubPos>, ctx: &mut RoomTic
             kind: sp.item,
             pos: SubPos::tile_center(sp.x, sp.y),
             vel: SubVel {
-                vx: sp.dir.sign().saturating_mul(8),
+                vx: sp.dir.map_or(0, |d| d.sign().saturating_mul(8)),
                 vy: 0,
             },
             pickup_lock_ticks: 0,
@@ -1315,11 +1386,7 @@ fn integrate_item_physics(grid: &TileGrid, it: &mut LooseItem) {
         && (grid.is_solid_i32(final_col, cand_row)
             || (cand_row < start_row && grid.is_platform_i32(final_col, cand_row)))
     {
-        it.pos.y = SubCoord(
-            SubCoord::from_tiles(cand_row.saturating_add(1))
-                .0
-                .saturating_add(TILE_SUB / 2),
-        );
+        it.pos.y = SubCoord::from_tiles(cand_row.saturating_add(1));
         it.vel.vy = 0;
         it.on_ground = true;
     } else if it.vel.vy > 0 && grid.is_solid_i32(final_col, cand_row) {
@@ -1380,9 +1447,13 @@ fn machine_at_sub(machines: &[Machine], pos: SubPos, kind: MachineKind) -> Optio
         .map(|m| m.dir)
 }
 
-fn resolve_action_tile(player: &PlayerState, aim_tile: Option<(u16, u16)>) -> (u16, u16) {
+fn resolve_action_tile(
+    player: &PlayerState,
+    aim_tile: Option<(u16, u16)>,
+    max_reach_tiles: i32,
+) -> Option<(u16, u16)> {
     if let Some((ax, ay)) = aim_tile {
-        return (ax, ay);
+        return within_tile_reach(player.pos, ax, ay, max_reach_tiles).then_some((ax, ay));
     }
     let tx = player
         .pos
@@ -1390,23 +1461,45 @@ fn resolve_action_tile(player: &PlayerState, aim_tile: Option<(u16, u16)>) -> (u
         .to_tile_floor()
         .saturating_add(player.facing.sign());
     let ty = player.pos.y.to_tile_floor();
-    (
+    Some((
         u16::try_from(tx.max(0)).unwrap_or(0),
         u16::try_from(ty.max(0)).unwrap_or(0),
-    )
+    ))
 }
 
-fn find_nearby_deposit_tile(grid: &TileGrid, ppos: SubPos, aim_pos: SubPos) -> Option<Tile> {
-    for center in [aim_pos, ppos] {
-        let cx = center.x.to_tile_floor();
-        let cy = center.y.to_tile_floor();
-        for dy in -2..=2 {
-            for dx in -2..=2 {
-                if let Some(c) = grid.coord_i32(cx.saturating_add(dx), cy.saturating_add(dy)) {
-                    let t = grid.get(c);
-                    if matches!(t, Tile::IntakeHopper | Tile::CannonBreech) {
-                        return Some(t);
-                    }
+fn nearest_open_drop_tile(grid: &TileGrid, tx: u16, ty: u16, player_pos: SubPos) -> (u16, u16) {
+    let x0 = i32::from(tx);
+    let y0 = i32::from(ty);
+    let mut best: Option<(i32, u16, u16)> = None;
+    for (nx, ny) in [(x0 - 1, y0), (x0 + 1, y0), (x0, y0 - 1), (x0, y0 + 1)] {
+        if let Some(c) = grid.coord_i32(nx, ny)
+            && !grid.get(c).is_solid()
+        {
+            let d = SubPos::tile_center(c.x(), c.y()).manhattan_dist(player_pos);
+            if best.is_none_or(|(bd, _, _)| d < bd) {
+                best = Some((d, c.x(), c.y()));
+            }
+        }
+    }
+    if let Some((_, ox, oy)) = best {
+        (ox, oy)
+    } else {
+        (
+            u16::try_from(player_pos.x.to_tile_floor().max(0)).unwrap_or(tx),
+            u16::try_from(player_pos.y.to_tile_floor().max(0)).unwrap_or(ty),
+        )
+    }
+}
+
+fn find_nearby_deposit_tile(grid: &TileGrid, aim_pos: SubPos) -> Option<Tile> {
+    let cx = aim_pos.x.to_tile_floor();
+    let cy = aim_pos.y.to_tile_floor();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if let Some(c) = grid.coord_i32(cx.saturating_add(dx), cy.saturating_add(dy)) {
+                let t = grid.get(c);
+                if matches!(t, Tile::IntakeHopper | Tile::CannonBreech) {
+                    return Some(t);
                 }
             }
         }
@@ -1540,6 +1633,12 @@ fn carve_rigs_and_chasm(grid: &mut TileGrid) {
     grid.set_xy(34, 19, Tile::Empty);
     grid.set_xy(35, 19, Tile::Empty);
     grid.set_xy(36, 19, Tile::Empty);
+    grid.set_xy(32, 20, Tile::Scaffold);
+    grid.set_xy(32, 22, Tile::Scaffold);
+    grid.set_xy(32, 24, Tile::Scaffold);
+    grid.set_xy(42, 21, Tile::Scaffold);
+    grid.set_xy(43, 21, Tile::Scaffold);
+    grid.set_xy(42, 23, Tile::Scaffold);
 
     for y in 0..=18 {
         for x in 54..64 {
@@ -1717,6 +1816,12 @@ fn apply_archetype_features(grid: &mut TileGrid, archetype: CavernArchetype) {
             }
         }
         CavernArchetype::SplitFoundry => {
+            for x in 16..=19 {
+                grid.set_xy(x, 20, Tile::Scaffold);
+            }
+            for x in 13..=16 {
+                grid.set_xy(x, 22, Tile::Scaffold);
+            }
             for x in 15..=21 {
                 grid.set_xy(x, 23, Tile::Scaffold);
             }
@@ -1740,13 +1845,13 @@ fn build_rig_interior_room(next_entity_id: &mut u32) -> RoomState {
     }
 
     for x in 1..(RIG_INTERIOR_DIMS.width - 1) {
-        if x != 6 {
+        if x != 1 && x != 14 {
             grid.set_xy(x, 6, Tile::Scaffold);
             grid.set_xy(x, 12, Tile::Scaffold);
         }
     }
 
-    grid.set_xy(1, 9, Tile::FeedPipe);
+    grid.set_xy(2, 10, Tile::FeedPipe);
     grid.set_xy(26, 7, Tile::CannonBreech);
     grid.set_xy(26, 13, Tile::CannonBreech);
 
@@ -1757,7 +1862,7 @@ fn build_rig_interior_room(next_entity_id: &mut u32) -> RoomState {
         machines.push(Machine::new(
             id,
             MachineKind::PneumaticLift,
-            6,
+            1,
             y,
             Dir::Right,
         ));
@@ -1795,6 +1900,12 @@ fn build_colony_vault_room(next_entity_id: &mut u32) -> RoomState {
         grid.set_xy(COLONY_VAULT_DIMS.width - 1, y, Tile::Bedrock);
     }
 
+    for x in 4..=6 {
+        grid.set_xy(x, 2, Tile::Scaffold);
+    }
+    for x in 1..=3 {
+        grid.set_xy(x, 4, Tile::Scaffold);
+    }
     for x in 4..20 {
         grid.set_xy(x, 6, Tile::Scaffold);
     }
