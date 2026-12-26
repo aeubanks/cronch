@@ -3,7 +3,7 @@
 ## Crate Boundaries
 
 - `crates/cronch-core` (active library crate): Pure Rust, zero external dependencies. Owns all simulation state across `types`, `relics`, `recipes`, `grid`, `machines`, `ecology`, `combat`, and `world` (deterministic world generation, factory automation, living colony behavior, player mechanics, and siege combat).
-- `crates/cronch-app` (active binary crate): Thin Bevy presentation, input, and rendering shell (`sprites`, `input`, `render`, `main`) depending strictly one-way on `cronch-core`. Holds simulation state in a Bevy resource, steps at fixed 60 Hz, and renders immutable simulation snapshots and emitted events.
+- `crates/cronch-app` (active binary crate): Thin Bevy presentation, input, rendering, game-feel, procedural audio, and UI shell (`sprites`, `input`, `render`, `juice`, `audio`, `hud`, `main`) depending strictly one-way on `cronch-core`. Holds simulation state in a Bevy resource, steps at fixed 60 Hz gated by hitstop, routes focus-gated hotkeys and UI actions through `HudAction`, drives pooled pixel particles and trauma camera shake via `JuiceState`, synthesizes procedural 16-bit PCM WAV SFX and species syllable voices at startup with graceful headless degradation, and renders immutable simulation snapshots and emitted events.
 
 Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` never depends on rendering, audio, windowing, or OS crates.
 

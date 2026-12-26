@@ -1,4 +1,6 @@
+use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
+use bevy::ui_widgets::Button as UiButton;
 use bevy::window::{PrimaryWindow, WindowFocused};
 use cronch_core::{
     BuildSelection, InputButtons, InputFrame, MachineKind, RunPhase, TileCoord, TileGrid,
@@ -84,11 +86,38 @@ impl Default for InputLatch {
 }
 
 impl InputLatch {
+    #[must_use]
+    pub(crate) const fn is_window_focused(&self) -> bool {
+        self.window_focused
+    }
+
     pub(crate) fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
         if !focused {
             self.clear_held_and_edges();
         }
+    }
+
+    pub(crate) fn toggle_machine(&mut self, kind: MachineKind) {
+        let tool = match kind {
+            MachineKind::Conveyor => BuildTool::Conveyor,
+            MachineKind::PneumaticLift => BuildTool::PneumaticLift,
+            MachineKind::AutoDrill => BuildTool::AutoDrill,
+            MachineKind::CronchPress => BuildTool::CronchPress,
+        };
+        self.toggle_tool(tool);
+    }
+
+    pub(crate) fn latch_continue_endless(&mut self) {
+        self.latch_edge(EDGE_CONTINUE_ENDLESS);
+    }
+
+    pub(crate) fn latch_reset_new_seed(&mut self) {
+        self.latch_edge(EDGE_RESET_NEW_SEED);
+    }
+
+    pub(crate) fn latch_reset_same_seed(&mut self) {
+        self.latch_edge(EDGE_RESET_SAME_SEED);
     }
 
     pub(crate) fn clear_held_and_edges(&mut self) {
@@ -263,12 +292,15 @@ pub(crate) fn capture_input(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     sim: Res<SimResource>,
+    mut ui_buttons: Query<&Hovered, With<UiButton>>,
     mut latch: ResMut<InputLatch>,
 ) {
+    let ui_pointer_over = ui_buttons.iter_mut().any(Hovered::get);
     capture_input_state(
         keys.into_inner(),
         mouse.into_inner(),
         sim.into_inner().state.phase,
+        ui_pointer_over,
         &mut latch,
     );
 }
@@ -277,6 +309,7 @@ fn capture_input_state(
     keys: &ButtonInput<KeyCode>,
     mouse: &ButtonInput<MouseButton>,
     phase: RunPhase,
+    ui_pointer_over: bool,
     latch: &mut InputLatch,
 ) {
     if !latch.window_focused {
@@ -313,10 +346,14 @@ fn capture_input_state(
     if keys.just_pressed(KeyCode::KeyE) {
         latch.latch_edge(EDGE_SLURP);
     }
-    if mouse.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::KeyK) {
+    if (!ui_pointer_over && mouse.just_pressed(MouseButton::Right))
+        || keys.just_pressed(KeyCode::KeyK)
+    {
         latch.latch_edge(EDGE_THROW);
     }
-    if mouse.just_pressed(MouseButton::Left) || keys.just_pressed(KeyCode::KeyJ) {
+    if (!ui_pointer_over && mouse.just_pressed(MouseButton::Left))
+        || keys.just_pressed(KeyCode::KeyJ)
+    {
         if latch.selected_tool.is_some() {
             latch.latch_edge(EDGE_BUILD_TRIGGER);
         } else {
@@ -333,43 +370,23 @@ fn capture_phase_and_tool_keys(
     shift_held: bool,
     latch: &mut InputLatch,
 ) {
-    if matches!(phase, RunPhase::SalvageDraft { .. }) {
-        if keys.just_pressed(KeyCode::Digit1) {
-            latch.draft_choice = Some(0);
-        } else if keys.just_pressed(KeyCode::Digit2) {
-            latch.draft_choice = Some(1);
-        } else if keys.just_pressed(KeyCode::Digit3) {
-            latch.draft_choice = Some(2);
+    if matches!(
+        phase,
+        RunPhase::ActiveCombat | RunPhase::WaveTransition { .. }
+    ) {
+        if keys.just_pressed(KeyCode::KeyX) {
+            latch.toggle_tool(BuildTool::Demolish);
+        } else if keys.just_pressed(KeyCode::Escape) {
+            latch.selected_tool = None;
         }
-    } else {
-        capture_build_tool_keys(keys, latch);
-    }
 
-    if keys.just_pressed(KeyCode::KeyR) {
-        if shift_held {
-            latch.latch_edge(EDGE_RESET_SAME_SEED);
-        } else {
-            latch.latch_edge(EDGE_RESET_NEW_SEED);
+        if keys.just_pressed(KeyCode::KeyR) {
+            if shift_held {
+                latch.latch_edge(EDGE_RESET_SAME_SEED);
+            } else {
+                latch.latch_edge(EDGE_RESET_NEW_SEED);
+            }
         }
-    }
-    if keys.just_pressed(KeyCode::KeyC) && phase == RunPhase::VictoryChoice {
-        latch.latch_edge(EDGE_CONTINUE_ENDLESS);
-    }
-}
-
-fn capture_build_tool_keys(keys: &ButtonInput<KeyCode>, latch: &mut InputLatch) {
-    if keys.just_pressed(KeyCode::Digit1) {
-        latch.toggle_tool(BuildTool::Conveyor);
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        latch.toggle_tool(BuildTool::PneumaticLift);
-    } else if keys.just_pressed(KeyCode::Digit3) {
-        latch.toggle_tool(BuildTool::AutoDrill);
-    } else if keys.just_pressed(KeyCode::Digit4) {
-        latch.toggle_tool(BuildTool::CronchPress);
-    } else if keys.just_pressed(KeyCode::KeyX) {
-        latch.toggle_tool(BuildTool::Demolish);
-    } else if keys.just_pressed(KeyCode::Escape) {
-        latch.selected_tool = None;
     }
 }
 
@@ -453,21 +470,45 @@ mod tests {
 
         keys.press(KeyCode::KeyD);
         keys.press(KeyCode::Space);
-        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, &mut latch);
+        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, false, &mut latch);
         let focused_frame = latch.consume_input_frame(&grid);
         assert_eq!(focused_frame.move_x, 1);
         assert!(focused_frame.buttons.has(InputButtons::JUMP_PRESSED));
 
         latch.set_window_focused(false);
-        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, &mut latch);
+        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, false, &mut latch);
         let unfocused_frame = latch.consume_input_frame(&grid);
         assert_eq!(unfocused_frame.move_x, 0);
         assert!(!unfocused_frame.buttons.has(InputButtons::JUMP_PRESSED));
         assert!(!unfocused_frame.buttons.has(InputButtons::JUMP_HELD));
 
         latch.set_window_focused(true);
-        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, &mut latch);
+        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, false, &mut latch);
         let refocused_frame = latch.consume_input_frame(&grid);
         assert_eq!(refocused_frame.move_x, 1);
+    }
+
+    #[test]
+    fn ui_button_hover_blocks_world_mouse_clicks_without_blocking_keyboard() {
+        let grid = TileGrid::new(
+            GridDims {
+                width: 28,
+                height: 18,
+            },
+            Tile::Empty,
+        );
+        let mut keys = ButtonInput::<KeyCode>::default();
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        let mut latch = InputLatch::default();
+
+        mouse.press(MouseButton::Left);
+        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, true, &mut latch);
+        let blocked = latch.consume_input_frame(&grid);
+        assert!(!blocked.buttons.has(InputButtons::CHOMP_PRESSED));
+
+        keys.press(KeyCode::KeyJ);
+        capture_input_state(&keys, &mouse, RunPhase::ActiveCombat, true, &mut latch);
+        let keyboard = latch.consume_input_frame(&grid);
+        assert!(keyboard.buttons.has(InputButtons::CHOMP_PRESSED));
     }
 }

@@ -10,7 +10,9 @@ use cronch_core::{
     Species, TILE_SUB, Tile, validate_placement,
 };
 
+use crate::hud::HudIcons;
 use crate::input::{InputLatch, cursor_tile_for_grid};
+use crate::juice::{FlashKind, JuiceState};
 use crate::sprites::{SpriteAtlas, SpriteId};
 use crate::{SimEventQueue, SimResource};
 
@@ -128,9 +130,13 @@ impl RenderVisualState {
     }
 }
 
+#[derive(Component, Default)]
+pub(crate) struct ParticlePoolSprite;
+
 #[derive(Resource, Default)]
 pub(crate) struct WorldRenderPools {
     sprites: Vec<Entity>,
+    particles: Vec<Entity>,
 }
 
 #[derive(Resource, Default)]
@@ -471,7 +477,9 @@ pub(crate) fn setup_renderer(
 ) {
     let atlas = SpriteAtlas::load(&mut images);
     let backdrop_handle = atlas.handle(SpriteId::BgCavernStrata);
+    let hud_icons = HudIcons::from_atlas(&atlas);
     commands.insert_resource(atlas);
+    commands.insert_resource(hud_icons);
 
     let aura_mesh = meshes.add(Annulus::new(22.0, 26.0));
     let aura_material = materials.add(ColorMaterial::from_color(Color::srgba(
@@ -524,6 +532,7 @@ pub(crate) fn sync_events_and_camera(
     sim: Res<SimResource>,
     events: Res<SimEventQueue>,
     atlas: Res<SpriteAtlas>,
+    juice: Res<JuiceState>,
     mut visual: ResMut<RenderVisualState>,
     mut queries: CameraVisualQueries,
 ) {
@@ -531,6 +540,7 @@ pub(crate) fn sync_events_and_camera(
     let world = &sim.into_inner().state;
     let event_list = &events.into_inner().events;
     let atlas = atlas.into_inner();
+    let juice = juice.into_inner();
 
     visual.room_flash_remaining = (visual.room_flash_remaining - dt).max(0.0);
     visual.cannon_recoil_secs = (visual.cannon_recoil_secs - dt).max(0.0);
@@ -557,15 +567,18 @@ pub(crate) fn sync_events_and_camera(
         visual.camera_pos = visual.camera_pos.lerp(target, blend);
     }
 
-    let snapped = visual.camera_pos.round();
+    let shake = juice.shake.sample();
+    let snapped = (visual.camera_pos + Vec2::new(shake.offset_x, shake.offset_y)).round();
     if let Ok(mut cam_tf) = queries.camera.single_mut() {
         cam_tf.translation.x = snapped.x;
         cam_tf.translation.y = snapped.y;
+        cam_tf.rotation = Quat::from_rotation_z(shake.rotation_rad);
     }
     update_backdrop_and_flash(
         world,
         snapped,
         visual.room_flash_remaining,
+        juice.flashes.screen_flash(),
         atlas,
         &mut queries,
     );
@@ -698,6 +711,7 @@ fn update_backdrop_and_flash(
     world: &SimWorld,
     cam_pos: Vec2,
     flash_remaining: f32,
+    screen_flash: Option<(FlashKind, f32)>,
     atlas: &SpriteAtlas,
     queries: &mut CameraVisualQueries,
 ) {
@@ -732,7 +746,7 @@ fn update_backdrop_and_flash(
     }
 
     if let Ok((mut flash_sprite, mut flash_tf)) = queries.flash.single_mut() {
-        let alpha = if flash_remaining <= 0.0 {
+        let room_alpha = if flash_remaining <= 0.0 {
             0.0
         } else if flash_remaining > ROOM_FLASH_PEAK_REMAINING {
             let rise = (ROOM_FLASH_DURATION - flash_remaining)
@@ -741,7 +755,19 @@ fn update_backdrop_and_flash(
         } else {
             (flash_remaining / ROOM_FLASH_PEAK_REMAINING).clamp(0.0, 1.0) * ROOM_FLASH_MAX_ALPHA
         };
-        flash_sprite.color = Color::srgba(0.071, 0.063, 0.102, alpha);
+        flash_sprite.color = if room_alpha > 0.01 {
+            Color::srgba(0.071, 0.063, 0.102, room_alpha)
+        } else if let Some((kind, intensity)) = screen_flash {
+            let [r, g, b, a] = kind.rgba();
+            Color::srgba(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                (f32::from(a) / 255.0) * intensity * 0.28,
+            )
+        } else {
+            Color::srgba(0.071, 0.063, 0.102, 0.0)
+        };
         flash_tf.translation = Vec3::new(cam_pos.x, cam_pos.y, z_layer::ROOM_FLASH);
     }
 }
@@ -881,19 +907,49 @@ fn tile_visual(tile: Tile) -> Option<(SpriteId, Color, Option<Vec2>)> {
     }
 }
 
+#[derive(SystemParam)]
+pub(crate) struct RenderReadCtx<'w> {
+    sim: Res<'w, SimResource>,
+    atlas: Res<'w, SpriteAtlas>,
+    juice: Res<'w, JuiceState>,
+}
+
+pub(crate) type WorldSpriteQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Sprite,
+        &'static mut Transform,
+        &'static mut Visibility,
+    ),
+    (With<WorldSprite>, Without<ParticlePoolSprite>),
+>;
+
+pub(crate) type ParticlePoolQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Sprite,
+        &'static mut Transform,
+        &'static mut Visibility,
+    ),
+    (With<ParticlePoolSprite>, Without<WorldSprite>),
+>;
+
 pub(crate) fn sync_world_entities(
     mut commands: Commands,
-    sim: Res<SimResource>,
+    ctx: RenderReadCtx,
     latch: Res<InputLatch>,
-    atlas: Res<SpriteAtlas>,
     visual: Res<RenderVisualState>,
     mut pools: ResMut<WorldRenderPools>,
-    mut sprite_query: Query<(&mut Sprite, &mut Transform, &mut Visibility), With<WorldSprite>>,
+    mut sprite_query: WorldSpriteQuery,
+    mut particle_query: ParticlePoolQuery,
 ) {
-    let world = &sim.into_inner().state;
+    let world = &ctx.sim.into_inner().state;
     let latch = latch.into_inner();
-    let atlas = atlas.into_inner();
+    let atlas = ctx.atlas.into_inner();
     let visual = visual.into_inner();
+    let juice = ctx.juice.into_inner();
     let room = world.active_room_state();
     let tick_phase = f32::from(u16::try_from(world.tick % 1024).unwrap_or(0));
 
@@ -902,7 +958,7 @@ pub(crate) fn sync_world_entities(
     if world.active_room == RoomId::CavernWorld {
         collect_battle_rigs(world, visual, tick_phase, &mut desired);
     }
-    collect_machines(room, tick_phase, &mut desired);
+    collect_machines(room, juice, tick_phase, &mut desired);
     collect_loose_items(room, &mut desired);
     collect_hero_and_stack(world, visual, &mut desired);
     if world.active_room == RoomId::CavernWorld {
@@ -917,6 +973,12 @@ pub(crate) fn sync_world_entities(
         &mut pools.sprites,
         &desired,
         &mut sprite_query,
+    );
+    sync_particle_pool(
+        &mut commands,
+        juice,
+        &mut pools.particles,
+        &mut particle_query,
     );
 }
 
@@ -1038,13 +1100,20 @@ fn collect_battle_rigs(
     }
 }
 
-fn collect_machines(room: &RoomState, tick_phase: f32, out: &mut Vec<SpriteSlot>) {
+fn collect_machines(
+    room: &RoomState,
+    juice: &JuiceState,
+    tick_phase: f32,
+    out: &mut Vec<SpriteSlot>,
+) {
     for machine in &room.machines {
         let (w, h) = machine.kind.footprint();
         let cx = (f32::from(machine.x) + f32::from(w) * 0.5) * TILE_PX;
         let cy = (f32::from(machine.y) + f32::from(h) * 0.5) * TILE_PX;
         let sprite = machine_sprite_id(machine.kind);
-        let color = if machine.stall_ticks > 0 {
+        let color = if let Some((kind, _)) = juice.flashes.entity_flash(machine.id) {
+            flash_tint(kind)
+        } else if machine.stall_ticks > 0 {
             Color::srgb(0.62, 0.58, 0.74)
         } else if machine.overclock_ticks > 0 {
             let glow = 0.08 * (tick_phase * 0.25).sin();
@@ -1241,16 +1310,16 @@ fn collect_transient_fx(
 pub(crate) fn sync_critters_and_talk(
     mut commands: Commands,
     fixed_time: Res<Time<Fixed>>,
-    sim: Res<SimResource>,
-    atlas: Res<SpriteAtlas>,
+    ctx: RenderReadCtx,
     aura_assets: Res<LeaderAuraAssets>,
     mut pools: ResMut<CritterRenderPools>,
     mut queries: CritterQueries,
 ) {
     let interp_alpha = fixed_time.into_inner().overstep_fraction();
-    let world = &sim.into_inner().state;
-    let atlas = atlas.into_inner();
+    let world = &ctx.sim.into_inner().state;
+    let atlas = ctx.atlas.into_inner();
     let aura_assets = aura_assets.into_inner();
+    let juice = ctx.juice.into_inner();
     let room = world.active_room_state();
     let tick_phase = f32::from(u16::try_from(world.tick % 1024).unwrap_or(0));
 
@@ -1261,6 +1330,7 @@ pub(crate) fn sync_critters_and_talk(
     for critter in &room.critters {
         push_critter_visuals(
             critter,
+            juice.flashes.entity_flash(critter.id),
             interp_alpha,
             tick_phase,
             &mut desired_sprites,
@@ -1304,6 +1374,7 @@ struct GlyphSlot {
 
 fn push_critter_visuals(
     critter: &Critter,
+    flash: Option<(FlashKind, f32)>,
     interp_alpha: f32,
     tick_phase: f32,
     sprites: &mut Vec<SpriteSlot>,
@@ -1334,6 +1405,9 @@ fn push_critter_visuals(
     if is_stunned {
         body.rotation = Quat::from_rotation_z(0.26 * (tick_phase * 0.35).sin());
         body.color = Color::srgb(0.84, 0.92, 1.0);
+    }
+    if let Some((kind, _)) = flash {
+        body.color = flash_tint(kind);
     }
     sprites.push(body);
 
@@ -1528,6 +1602,62 @@ fn sync_glyph_pool(
     }
     for &entity in pool.iter().skip(desired.len()) {
         if let Ok((_, _, _, mut vis)) = query.get_mut(entity) {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
+
+fn flash_tint(kind: FlashKind) -> Color {
+    let [r, g, b, _] = kind.rgba();
+    Color::srgb(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    )
+}
+
+fn sync_particle_pool(
+    commands: &mut Commands,
+    juice: &JuiceState,
+    pool: &mut Vec<Entity>,
+    query: &mut ParticlePoolQuery,
+) {
+    let mut used = 0usize;
+    for particle in juice.particles.active_particles() {
+        let [r, g, b, a] = particle.color_rgba;
+        let alpha = (f32::from(a) / 255.0) * particle.life_ratio();
+        let color = Color::srgba(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            alpha,
+        );
+        let (px, py) = particle.pixel_pos();
+        let size = Vec2::splat((particle.size_px * 2.0).max(2.0));
+        let pos = Vec3::new(px, py, z_layer::COMBAT_FX + 0.5);
+
+        if let Some(&entity) = pool.get(used) {
+            if let Ok((mut sprite, mut tf, mut vis)) = query.get_mut(entity) {
+                sprite.color = color;
+                sprite.custom_size = Some(size);
+                tf.translation = pos;
+                *vis = Visibility::Inherited;
+            }
+        } else {
+            let entity = commands
+                .spawn((
+                    ParticlePoolSprite,
+                    Sprite::from_color(color, size),
+                    Transform::from_translation(pos),
+                    Visibility::Inherited,
+                ))
+                .id();
+            pool.push(entity);
+        }
+        used += 1;
+    }
+    for &entity in pool.iter().skip(used) {
+        if let Ok((_, _, mut vis)) = query.get_mut(entity) {
             *vis = Visibility::Hidden;
         }
     }
