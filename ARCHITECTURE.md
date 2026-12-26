@@ -3,7 +3,7 @@
 ## Crate Boundaries
 
 - `crates/cronch-core` (active library crate): Pure Rust, zero external dependencies. Owns all simulation state across `types`, `relics`, `recipes`, `grid`, `machines`, `ecology`, `combat`, and `world` (deterministic world generation, factory automation, living colony behavior, player mechanics, and siege combat).
-- `crates/cronch-app` (planned binary crate, not yet in workspace members): Thin Bevy 0.20 presentation, input, audio, and UI shell depending strictly one-way on `cronch-core`. Holds simulation state in a Bevy resource, steps at fixed 60 Hz, and renders immutable simulation snapshots and emitted events.
+- `crates/cronch-app` (active binary crate): Thin Bevy presentation, input, and rendering shell (`sprites`, `input`, `render`, `main`) depending strictly one-way on `cronch-core`. Holds simulation state in a Bevy resource, steps at fixed 60 Hz, and renders immutable simulation snapshots and emitted events.
 
 Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` never depends on rendering, audio, windowing, or OS crates.
 
@@ -17,7 +17,7 @@ Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` neve
 
 ## Art Pipeline & Cross-Platform Targets
 
-- **Hi-Fi Muted Pixel Art PNG sprites**: Canonical sprites live under `assets/sprites/*.png` and load through Bevy 0.20's built-in PNG decoder using `ImageSampler::nearest()`, with zero `resvg` or vector-rasterizer dependencies.
+- **Hi-Fi Muted Pixel Art PNG sprites**: 77 canonical sprites live under `assets/sprites/*.png`, embedded via `include_bytes!` and decoded through Bevy's built-in PNG loader using `ImageSampler::nearest()`, with zero `resvg` or vector-rasterizer dependencies.
 - **Linux and macOS portability**: Both platforms are first-class targets. The repository contains no `.cargo/config.toml` linker or CPU overrides, no Linux-only dependencies, and no hardcoded OS paths.
 
 ## Codebase Hygiene Gates

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/cronch-core"]
+members = ["crates/cronch-core", "crates/cronch-app"]
 resolver = "3"
 
 [workspace.package]

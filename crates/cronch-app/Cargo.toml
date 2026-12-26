@@ -1,0 +1,12 @@
+[package]
+name = "cronch-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cronch-core = { path = "../cronch-core" }
+bevy = { version = "0.20", default-features = false, features = ["2d", "ui", "bevy_audio", "wav", "png"] }
+
+[lints]
+workspace = true
