@@ -1,13 +1,14 @@
-use core::f32::consts::PI;
+use core::f32::consts::{FRAC_PI_4, PI};
 
 use bevy::camera::ScalingMode;
 use bevy::ecs::query::QueryFilter;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use cronch_core::{
-    Caste, CreatureEmote, Critter, CritterBehavior, Dir, DreadnoughtKind, ItemKind, MachineKind,
-    ProjectileOwner, RawKind, RoomId, RoomState, ShellKind, SiegeBeamState, SimEvent, SimWorld,
-    Species, TILE_SUB, Tile, validate_placement,
+    BUILD_REACH_TILES, BoardingPayload, Caste, CreatureEmote, Critter, CritterBehavior, Dir,
+    DreadnoughtKind, FlightMode, ItemKind, MachineKind, ProjectileOwner, RawKind, RoomId,
+    RoomState, ShellKind, SiegeBeamState, SimEvent, SimWorld, Species, SubPos, TILE_SUB, Tile,
+    validate_placement, within_tile_reach,
 };
 
 use crate::hud::HudIcons;
@@ -23,10 +24,10 @@ const VIRTUAL_HEIGHT: f32 = 720.0;
 const ROOM_FLASH_DURATION: f32 = 0.22;
 const ROOM_FLASH_PEAK_REMAINING: f32 = 0.16;
 const ROOM_FLASH_MAX_ALPHA: f32 = 0.78;
-const PLAYER_RIG_CENTER: Vec2 = Vec2::new(37.5 * TILE_PX, 22.0 * TILE_PX);
-const PLAYER_CANNON_POS: Vec2 = Vec2::new(40.5 * TILE_PX, 22.5 * TILE_PX);
-const RIVAL_RIG_CENTER: Vec2 = Vec2::new(58.0 * TILE_PX, 22.0 * TILE_PX);
-const RIVAL_CANNON_POS: Vec2 = Vec2::new(54.5 * TILE_PX, 22.5 * TILE_PX);
+const PLAYER_RIG_CENTER: Vec2 = Vec2::new(37.5 * TILE_PX, 22.5 * TILE_PX);
+const PLAYER_CANNON_POS: Vec2 = Vec2::new(41.5 * TILE_PX - 60.0, 22.5 * TILE_PX - 2.0);
+const RIVAL_RIG_CENTER: Vec2 = Vec2::new(58.5 * TILE_PX, 22.5 * TILE_PX);
+const RIVAL_CANNON_POS: Vec2 = Vec2::new(54.0 * TILE_PX + 60.0, 22.5 * TILE_PX - 2.0);
 const RIVAL_MUZZLE_POS: Vec2 = Vec2::new(54.0 * TILE_PX, 22.5 * TILE_PX);
 
 pub(crate) mod z_layer {
@@ -34,6 +35,7 @@ pub(crate) mod z_layer {
     pub(crate) const ROOM_PROPS_NESTS: f32 = 2.0;
     pub(crate) const TERRAIN_TILES: f32 = 4.0;
     pub(crate) const RIG_CHASSIS: f32 = 6.0;
+    pub(crate) const DOOR_HATCH: f32 = 6.5;
     pub(crate) const RIG_CANNONS: f32 = 7.0;
     pub(crate) const MACHINES: f32 = 8.0;
     pub(crate) const LEADER_AURA: f32 = 9.0;
@@ -49,6 +51,29 @@ pub(crate) mod z_layer {
     pub(crate) const DISRUPTION_GLYPHS: f32 = 20.0;
     pub(crate) const COMBAT_FX: f32 = 22.0;
     pub(crate) const ROOM_FLASH: f32 = 25.0;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpritePadding {
+    pub(crate) height: u16,
+    pub(crate) top_pad: u16,
+    pub(crate) bot_pad: u16,
+}
+
+impl SpritePadding {
+    #[must_use]
+    pub(crate) fn opaque_height(self) -> f32 {
+        f32::from(
+            self.height
+                .saturating_sub(self.top_pad)
+                .saturating_sub(self.bot_pad),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn center_above_feet(self) -> f32 {
+        f32::from(self.height) * 0.5 - f32::from(self.bot_pad)
+    }
 }
 
 #[derive(Resource)]
@@ -137,6 +162,7 @@ pub(crate) struct ParticlePoolSprite;
 pub(crate) struct WorldRenderPools {
     sprites: Vec<Entity>,
     particles: Vec<Entity>,
+    desired: Vec<SpriteSlot>,
 }
 
 #[derive(Resource, Default)]
@@ -144,6 +170,9 @@ pub(crate) struct CritterRenderPools {
     sprites: Vec<Entity>,
     auras: Vec<Entity>,
     glyphs: Vec<Entity>,
+    desired_sprites: Vec<SpriteSlot>,
+    desired_auras: Vec<AuraSlot>,
+    desired_glyphs: Vec<GlyphSlot>,
 }
 
 struct SpriteSlot {
@@ -212,7 +241,7 @@ impl TalkPose {
 type MainCameraQuery<'w, 's> = Query<
     'w,
     's,
-    &'static mut Transform,
+    (&'static mut Transform, &'static Projection),
     (
         With<MainCamera>,
         Without<BackdropSprite>,
@@ -343,15 +372,16 @@ pub(crate) const fn syllable_period_ticks(caste: Caste, emote: CreatureEmote) ->
 #[must_use]
 pub(crate) const fn face_anchor_px(caste: Caste, facing: Dir) -> (i16, i16) {
     let (dx, dy) = match caste {
-        Caste::SlimeGrazer => (4, 14),
-        Caste::SlimeCrown => (6, 20),
-        Caste::BeetleMiner | Caste::BeetleGuard => (12, 12),
-        Caste::BeetleMatriarch => (16, 15),
-        Caste::GoblinScavenger => (7, 20),
-        Caste::GoblinChef => (7, 22),
-        Caste::GoblinTinker => (7, 19),
-        Caste::GoblinWarchief => (10, 24),
-        Caste::CaveGrub => (8, 10),
+        Caste::SlimeGrazer => (11, 8),
+        Caste::SlimeCrown => (14, 10),
+        Caste::BeetleMiner => (8, 6),
+        Caste::BeetleGuard => (10, 7),
+        Caste::BeetleMatriarch => (11, 11),
+        Caste::CaveGrub => (13, 4),
+        Caste::GoblinScavenger => (10, 29),
+        Caste::GoblinChef => (-2, 26),
+        Caste::GoblinTinker => (9, 23),
+        Caste::GoblinWarchief => (2, 29),
     };
     match facing {
         Dir::Right => (dx, dy),
@@ -510,11 +540,11 @@ pub(crate) fn setup_renderer(
     ));
 
     let mut backdrop = Sprite::from_image(backdrop_handle);
-    backdrop.custom_size = Some(Vec2::new(1440.0, 810.0));
+    backdrop.custom_size = Some(Vec2::new(1920.0, 1080.0));
     commands.spawn((
         BackdropSprite,
         backdrop,
-        Transform::from_xyz(42.0 * TILE_PX, 22.5 * TILE_PX, z_layer::BACKDROP),
+        Transform::from_xyz(34.0 * TILE_PX, 22.5 * TILE_PX, z_layer::BACKDROP),
     ));
 
     commands.spawn((
@@ -559,7 +589,15 @@ pub(crate) fn sync_events_and_camera(
         visual.room_flash_remaining = ROOM_FLASH_DURATION;
     }
 
-    let target = camera_target_for_world(world);
+    let view_size = queries
+        .camera
+        .single()
+        .ok()
+        .map_or(Vec2::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT), |(_, proj)| {
+            viewport_size_from_projection(proj)
+        });
+
+    let target = camera_target_for_world(world, view_size);
     if room_switched {
         visual.camera_pos = target;
     } else {
@@ -569,7 +607,7 @@ pub(crate) fn sync_events_and_camera(
 
     let shake = juice.shake.sample();
     let snapped = (visual.camera_pos + Vec2::new(shake.offset_x, shake.offset_y)).round();
-    if let Ok(mut cam_tf) = queries.camera.single_mut() {
+    if let Ok((mut cam_tf, _)) = queries.camera.single_mut() {
         cam_tf.translation.x = snapped.x;
         cam_tf.translation.y = snapped.y;
         cam_tf.rotation = Quat::from_rotation_z(shake.rotation_rad);
@@ -617,7 +655,7 @@ fn ingest_sim_events(events: &[SimEvent], visual: &mut RenderVisualState) {
                 visual.push_fx(
                     RoomId::CavernWorld,
                     SpriteId::FxExplosion,
-                    RIVAL_CANNON_POS + Vec2::new(24.0, 8.0),
+                    RIVAL_RIG_CENTER,
                     Color::WHITE,
                     0.28,
                 );
@@ -626,7 +664,7 @@ fn ingest_sim_events(events: &[SimEvent], visual: &mut RenderVisualState) {
                 visual.push_fx(
                     RoomId::CavernWorld,
                     SpriteId::FxExplosion,
-                    PLAYER_CANNON_POS + Vec2::new(-16.0, 8.0),
+                    PLAYER_RIG_CENTER,
                     Color::WHITE,
                     0.28,
                 );
@@ -681,7 +719,18 @@ fn ingest_sim_events(events: &[SimEvent], visual: &mut RenderVisualState) {
     }
 }
 
-fn camera_target_for_world(world: &SimWorld) -> Vec2 {
+fn viewport_size_from_projection(projection: &Projection) -> Vec2 {
+    if let Projection::Orthographic(ortho) = projection {
+        let size = ortho.area.size();
+        if size.x.is_finite() && size.y.is_finite() && size.x > 0.0 && size.y > 0.0 {
+            return size;
+        }
+    }
+    Vec2::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT)
+}
+
+#[must_use]
+pub(crate) fn camera_target_for_world(world: &SimWorld, view_size: Vec2) -> Vec2 {
     let room = world.active_room_state();
     let room_w = f32::from(room.grid.width()) * TILE_PX;
     let room_h = f32::from(room.grid.height()) * TILE_PX;
@@ -689,22 +738,30 @@ fn camera_target_for_world(world: &SimWorld) -> Vec2 {
         return Vec2::new(room_w * 0.5, room_h * 0.5);
     }
 
-    let min_x = VIRTUAL_WIDTH * 0.5;
-    let max_x = (room_w - VIRTUAL_WIDTH * 0.5).max(min_x);
-    let min_y = VIRTUAL_HEIGHT * 0.5;
-    let max_y = (room_h - VIRTUAL_HEIGHT * 0.5).max(min_y);
+    let half_w = view_size.x * 0.5;
+    let half_h = view_size.y * 0.5;
+    let min_x = half_w.min(room_w * 0.5);
+    let max_x = (room_w - half_w).max(min_x);
+    let min_y = half_h.min(room_h * 0.5);
+    let max_y = (room_h - half_h).max(min_y);
 
     let player_x = sub_to_world(world.player.pos.x.0);
     let player_y = sub_to_world(world.player.pos.y.0);
     let player_tile_y = world.player.pos.y.to_tile_floor();
-    if player_tile_y >= 17 {
-        Vec2::new(
-            (42.0 * TILE_PX).clamp(min_x, max_x),
-            (22.5 * TILE_PX).clamp(min_y, max_y),
-        )
+    let chasm_bias = if player_tile_y >= 17 {
+        let ramp = ((player_x - 16.0 * TILE_PX) / (12.0 * TILE_PX)).clamp(0.0, 1.0);
+        ramp * (14.0 * TILE_PX)
     } else {
-        Vec2::new(player_x.clamp(min_x, max_x), player_y.clamp(min_y, max_y))
-    }
+        0.0
+    };
+    let margin = (half_w - 4.0 * TILE_PX).max(0.0);
+    let desired_x = (player_x + chasm_bias).clamp(player_x - margin, player_x + margin);
+    let desired_y = if (17..=25).contains(&player_tile_y) {
+        player_y.max(22.5 * TILE_PX)
+    } else {
+        player_y
+    };
+    Vec2::new(desired_x.clamp(min_x, max_x), desired_y.clamp(min_y, max_y))
 }
 
 fn update_backdrop_and_flash(
@@ -723,22 +780,31 @@ fn update_backdrop_and_flash(
     if let Ok((mut sprite, mut tf)) = queries.backdrop.single_mut() {
         match world.active_room {
             RoomId::CavernWorld => {
-                sprite.image = atlas.handle(SpriteId::BgCavernStrata);
-                sprite.custom_size = Some(Vec2::new(1440.0, 810.0));
+                let target = atlas.handle(SpriteId::BgCavernStrata);
+                if sprite.image.id() != target.id() {
+                    sprite.image = target;
+                }
+                sprite.custom_size = Some(Vec2::new(1920.0, 1080.0));
                 sprite.color = Color::WHITE;
                 let parallax = cam_pos - (cam_pos - center) * 0.25;
                 tf.translation =
                     Vec3::new(parallax.x.round(), parallax.y.round(), z_layer::BACKDROP);
             }
             RoomId::RigInterior => {
-                sprite.image = atlas.handle(SpriteId::BgRigInterior);
-                sprite.custom_size = Some(Vec2::new(960.0, 600.0));
+                let target = atlas.handle(SpriteId::BgRigInterior);
+                if sprite.image.id() != target.id() {
+                    sprite.image = target;
+                }
+                sprite.custom_size = Some(Vec2::new(960.0, 540.0));
                 sprite.color = Color::WHITE;
                 tf.translation = Vec3::new(center.x.round(), center.y.round(), z_layer::BACKDROP);
             }
             RoomId::ColonyVault => {
-                sprite.image = atlas.handle(SpriteId::BgCavernStrata);
-                sprite.custom_size = Some(Vec2::new(1440.0, 810.0));
+                let target = atlas.handle(SpriteId::BgCavernStrata);
+                if sprite.image.id() != target.id() {
+                    sprite.image = target;
+                }
+                sprite.custom_size = Some(Vec2::new(1920.0, 1080.0));
                 sprite.color = Color::srgb(0.58, 0.62, 0.74);
                 tf.translation = Vec3::new(center.x.round(), center.y.round(), z_layer::BACKDROP);
             }
@@ -777,7 +843,7 @@ pub(crate) fn sync_tile_grid(
     sim: Res<SimResource>,
     atlas: Res<SpriteAtlas>,
     mut cache: ResMut<TileRenderCache>,
-    mut tile_sprites: Query<&mut Sprite, With<TileSprite>>,
+    mut tile_sprites: Query<(&mut Sprite, &mut Transform), With<TileSprite>>,
 ) {
     let world = &sim.into_inner().state;
     let atlas = atlas.into_inner();
@@ -813,6 +879,7 @@ pub(crate) fn sync_tile_grid(
             }
             let existing = cache.entities.get(idx).copied().flatten();
             let visual = tile_visual(tile);
+            let pos = tile_sprite_position(tile, tx, ty);
             match (existing, visual) {
                 (Some(entity), None) => {
                     commands.entity(entity).despawn();
@@ -821,23 +888,22 @@ pub(crate) fn sync_tile_grid(
                     }
                 }
                 (Some(entity), Some((sprite_id, color, size))) => {
-                    if let Ok(mut sprite) = tile_sprites.get_mut(entity) {
-                        sprite.image = atlas.handle(sprite_id);
+                    if let Ok((mut sprite, mut tf)) = tile_sprites.get_mut(entity) {
+                        let target = atlas.handle(sprite_id);
+                        if sprite.image.id() != target.id() {
+                            sprite.image = target;
+                        }
                         sprite.color = color;
                         sprite.custom_size = size;
+                        tf.translation = pos;
                     }
                 }
                 (None, Some((sprite_id, color, size))) => {
                     let mut sprite = Sprite::from_image(atlas.handle(sprite_id));
                     sprite.color = color;
                     sprite.custom_size = size;
-                    let center = tile_center_world(tx, ty);
                     let entity = commands
-                        .spawn((
-                            TileSprite,
-                            sprite,
-                            Transform::from_xyz(center.x, center.y, z_layer::TERRAIN_TILES),
-                        ))
+                        .spawn((TileSprite, sprite, Transform::from_translation(pos)))
                         .id();
                     if let Some(entry) = cache.entities.get_mut(idx) {
                         *entry = Some(entity);
@@ -849,9 +915,21 @@ pub(crate) fn sync_tile_grid(
     }
 }
 
+fn tile_sprite_position(tile: Tile, tx: u16, ty: u16) -> Vec3 {
+    if tile == Tile::CannonBreech {
+        Vec3::new(
+            (f32::from(tx) + 0.5) * TILE_PX,
+            f32::from(ty) * TILE_PX + 24.0,
+            z_layer::MACHINES - 0.5,
+        )
+    } else {
+        tile_center_world(tx, ty).extend(z_layer::TERRAIN_TILES)
+    }
+}
+
 fn tile_visual(tile: Tile) -> Option<(SpriteId, Color, Option<Vec2>)> {
     match tile {
-        Tile::Empty => None,
+        Tile::Empty | Tile::RigHull => None,
         Tile::Bedrock => Some((
             SpriteId::TileBedrock,
             Color::WHITE,
@@ -885,11 +963,6 @@ fn tile_visual(tile: Tile) -> Option<(SpriteId, Color, Option<Vec2>)> {
         )),
         Tile::Scaffold => Some((
             SpriteId::TileScaffold,
-            Color::WHITE,
-            Some(Vec2::splat(TILE_PX)),
-        )),
-        Tile::RigHull => Some((
-            SpriteId::TileRigWall,
             Color::WHITE,
             Some(Vec2::splat(TILE_PX)),
         )),
@@ -941,7 +1014,7 @@ pub(crate) fn sync_world_entities(
     ctx: RenderReadCtx,
     latch: Res<InputLatch>,
     visual: Res<RenderVisualState>,
-    mut pools: ResMut<WorldRenderPools>,
+    pools: ResMut<WorldRenderPools>,
     mut sprite_query: WorldSpriteQuery,
     mut particle_query: ParticlePoolQuery,
 ) {
@@ -953,25 +1026,26 @@ pub(crate) fn sync_world_entities(
     let room = world.active_room_state();
     let tick_phase = f32::from(u16::try_from(world.tick % 1024).unwrap_or(0));
 
-    let mut desired = Vec::with_capacity(96);
-    collect_room_props(room, &mut desired);
+    let pools = pools.into_inner();
+    pools.desired.clear();
+    collect_room_props(world, room, tick_phase, &mut pools.desired);
     if world.active_room == RoomId::CavernWorld {
-        collect_battle_rigs(world, visual, tick_phase, &mut desired);
+        collect_battle_rigs(world, visual, tick_phase, &mut pools.desired);
     }
-    collect_machines(room, juice, tick_phase, &mut desired);
-    collect_loose_items(room, &mut desired);
-    collect_hero_and_stack(world, visual, &mut desired);
+    collect_machines(room, juice, tick_phase, &mut pools.desired);
+    collect_loose_items(room, &mut pools.desired);
+    collect_hero_and_stack(world, visual, &mut pools.desired);
     if world.active_room == RoomId::CavernWorld {
-        collect_projectiles(world, &mut desired);
+        collect_projectiles(world, &mut pools.desired);
     }
-    collect_build_ghost(world, room, latch, &mut desired);
-    collect_transient_fx(world.active_room, visual, &mut desired);
+    collect_build_ghost(world, room, latch, &mut pools.desired);
+    collect_transient_fx(world.active_room, visual, &mut pools.desired);
 
     sync_sprite_pool::<WorldSprite, _>(
         &mut commands,
         atlas,
         &mut pools.sprites,
-        &desired,
+        &pools.desired,
         &mut sprite_query,
     );
     sync_particle_pool(
@@ -982,13 +1056,18 @@ pub(crate) fn sync_world_entities(
     );
 }
 
-fn collect_room_props(room: &RoomState, out: &mut Vec<SpriteSlot>) {
+fn collect_room_props(
+    world: &SimWorld,
+    room: &RoomState,
+    tick_phase: f32,
+    out: &mut Vec<SpriteSlot>,
+) {
     for door in &room.doorways {
         let cx = (f32::from(door.x) + 0.5) * TILE_PX;
         let cy = f32::from(door.y) * TILE_PX + 24.0;
         out.push(SpriteSlot::simple(
             SpriteId::TileDoorHatch,
-            Vec3::new(cx, cy, z_layer::ROOM_PROPS_NESTS),
+            Vec3::new(cx, cy, z_layer::DOOR_HATCH),
         ));
     }
     for burrow in &room.burrows {
@@ -999,21 +1078,54 @@ fn collect_room_props(room: &RoomState, out: &mut Vec<SpriteSlot>) {
             Species::CaveGrub => SpriteId::TileGrubHoard,
         };
         let cx = (f32::from(burrow.x) + 0.5) * TILE_PX;
-        let cy = f32::from(burrow.y) * TILE_PX + 24.0;
+        let cy = (f32::from(burrow.y) * TILE_PX + nest_sprite_padding(sprite).center_above_feet())
+            .round();
         out.push(SpriteSlot::simple(
             sprite,
             Vec3::new(cx, cy, z_layer::ROOM_PROPS_NESTS),
         ));
     }
     if let Some(hoard_pos) = room.goblin_hoard_pos {
-        out.push(SpriteSlot::simple(
-            SpriteId::TileGoblinCauldron,
-            Vec3::new(
-                sub_to_world(hoard_pos.x.0).round(),
-                (sub_to_world(hoard_pos.y.0) + 24.0).round(),
-                z_layer::ROOM_PROPS_NESTS,
-            ),
-        ));
+        let has_goblin_burrow_nearby = room.burrows.iter().any(|b| {
+            b.spawn_caste.species() == Species::RivalGoblin
+                && SubPos::tile_floor_origin(b.x, b.y).manhattan_dist(hoard_pos) <= TILE_SUB
+        });
+        if !has_goblin_burrow_nearby {
+            let cy_off = nest_sprite_padding(SpriteId::TileGoblinCauldron).center_above_feet();
+            out.push(SpriteSlot::simple(
+                SpriteId::TileGoblinCauldron,
+                Vec3::new(
+                    sub_to_world(hoard_pos.x.0).round(),
+                    (sub_to_world(hoard_pos.y.0) + cy_off).round(),
+                    z_layer::ROOM_PROPS_NESTS,
+                ),
+            ));
+        }
+    }
+    if room.id == RoomId::RigInterior {
+        let siege_active = matches!(
+            world.dreadnought.siege_beam,
+            SiegeBeamState::Charging { .. }
+        );
+        let heavy_incoming = world.projectiles.iter().any(|p| {
+            p.owner == ProjectileOwner::Rival
+                && (p.flight == FlightMode::Ballistic
+                    || !matches!(p.boarding, BoardingPayload::None))
+        });
+        let pulse = 0.5 + 0.5 * (tick_phase * 0.28).sin();
+        let mut periscope = SpriteSlot::simple(
+            SpriteId::UiPeriscopeBadge,
+            Vec3::new(23.0 * TILE_PX, 15.0 * TILE_PX, z_layer::ROOM_PROPS_NESTS),
+        );
+        periscope.custom_size = Some(Vec2::splat(48.0));
+        periscope.color = if siege_active {
+            Color::srgb(1.0, 0.30 + 0.25 * pulse, 0.32 + 0.20 * pulse)
+        } else if heavy_incoming {
+            Color::srgb(1.0, 0.72 + 0.18 * pulse, 0.32)
+        } else {
+            Color::WHITE
+        };
+        out.push(periscope);
     }
 }
 
@@ -1027,7 +1139,7 @@ fn collect_battle_rigs(
         SpriteId::RigPlayerChassis,
         PLAYER_RIG_CENTER.extend(z_layer::RIG_CHASSIS),
     );
-    player_chassis.custom_size = Some(Vec2::new(256.0, 192.0));
+    player_chassis.custom_size = Some(Vec2::new(288.0, 224.0));
     out.push(player_chassis);
 
     let recoil_px = (visual.cannon_recoil_secs / 0.14).clamp(0.0, 1.0) * 6.0;
@@ -1048,7 +1160,7 @@ fn collect_battle_rigs(
         DreadnoughtKind::LichBaronCitadel => SpriteId::RigRivalCitadel,
     };
     let rival_color = if visual.rival_hit_flash_secs > 0.0 {
-        Color::srgb(1.0, 0.72, 0.68)
+        Color::linear_rgb(2.6, 1.5, 1.4)
     } else if world.dreadnought.stun_ticks > 0 {
         Color::srgb(0.74, 0.86, 1.0)
     } else {
@@ -1068,7 +1180,7 @@ fn collect_battle_rigs(
             z_layer::RIG_CHASSIS,
         ),
     );
-    rival_chassis.custom_size = Some(Vec2::new(256.0, 192.0));
+    rival_chassis.custom_size = Some(Vec2::new(288.0, 224.0));
     rival_chassis.color = rival_color;
     out.push(rival_chassis);
 
@@ -1125,6 +1237,20 @@ fn collect_machines(
         slot.flip_x = machine.dir == Dir::Left;
         slot.color = color;
         out.push(slot);
+
+        if machine.kind == MachineKind::CronchPress
+            && let Some(raw) = machine.staged_raw
+        {
+            let (raw_sprite, raw_color) = item_sprite_and_tint(ItemKind::Raw(raw));
+            let bob = (tick_phase * 0.16).sin() * 2.0;
+            let mut staged = SpriteSlot::simple(
+                raw_sprite,
+                Vec3::new(cx.round(), (cy + 14.0 + bob).round(), z_layer::LOOSE_ITEMS),
+            );
+            staged.color = raw_color;
+            staged.custom_size = Some(Vec2::splat(20.0));
+            out.push(staged);
+        }
     }
 }
 
@@ -1135,7 +1261,7 @@ fn collect_loose_items(room: &RoomState, out: &mut Vec<SpriteSlot>) {
             sprite,
             Vec3::new(
                 sub_to_world(item.pos.x.0).round(),
-                (sub_to_world(item.pos.y.0) + 12.0).round(),
+                (sub_to_world(item.pos.y.0) + 16.0).round(),
                 z_layer::LOOSE_ITEMS,
             ),
         );
@@ -1163,11 +1289,12 @@ fn collect_hero_and_stack(world: &SimWorld, visual: &RenderVisualState, out: &mu
     } else {
         1.0
     };
+    let hero_center_off = hero_sprite_padding(hero_sprite).center_above_feet();
     let mut hero = SpriteSlot::simple(
         hero_sprite,
         Vec3::new(
             feet_x.round(),
-            (feet_y + 24.0 * charge_squash).round(),
+            (feet_y + hero_center_off * charge_squash).round(),
             z_layer::PLAYER,
         ),
     );
@@ -1225,9 +1352,30 @@ fn collect_projectiles(world: &SimWorld, out: &mut Vec<SpriteSlot>) {
             ),
         );
         slot.color = color;
-        slot.flip_x = proj.vel.vx < 0;
+        slot.rotation = projectile_rotation(sprite, proj.vel.vx, proj.vel.vy);
+        slot.flip_x = false;
         out.push(slot);
     }
+}
+
+#[must_use]
+pub(crate) fn projectile_rotation(sprite: SpriteId, vx: i32, vy: i32) -> Quat {
+    let directional = matches!(
+        sprite,
+        SpriteId::ShellSlug
+            | SpriteId::ShellFlak
+            | SpriteId::ShellSlag
+            | SpriteId::ShellMend
+            | SpriteId::ShellSiphon
+    );
+    if !directional || (vx == 0 && vy == 0) {
+        return Quat::IDENTITY;
+    }
+    let dx =
+        f32::from(i16::try_from(vx.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0));
+    let dy =
+        f32::from(i16::try_from(vy.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0));
+    Quat::from_rotation_z(dy.atan2(dx) - FRAC_PI_4)
 }
 
 fn collect_build_ghost(
@@ -1242,23 +1390,26 @@ fn collect_build_ghost(
     let Some(coord) = cursor_tile_for_grid(latch.cursor_world, &room.grid) else {
         return;
     };
+    let in_reach = within_tile_reach(world.player.pos, coord.x(), coord.y(), BUILD_REACH_TILES);
     let ghost = if let Some(kind) = tool.machine_kind() {
         let (w, h) = kind.footprint();
-        let valid = validate_placement(
-            world.active_room,
-            &room.grid,
-            &room.machines,
-            kind,
-            coord,
-            world.bolts,
-        )
-        .is_ok();
+        let valid = in_reach
+            && validate_placement(
+                world.active_room,
+                &room.grid,
+                &room.machines,
+                kind,
+                coord,
+                world.bolts,
+            )
+            .is_ok();
         let cx = (f32::from(coord.x()) + f32::from(w) * 0.5) * TILE_PX;
         let cy = (f32::from(coord.y()) + f32::from(h) * 0.5) * TILE_PX;
         let mut slot = SpriteSlot::simple(
             machine_sprite_id(kind),
             Vec3::new(cx, cy, z_layer::TELEGRAPHS_GHOST),
         );
+        slot.flip_x = world.player.facing == Dir::Left;
         slot.color = if valid {
             Color::srgba(0.49, 0.96, 0.86, 0.55)
         } else {
@@ -1266,10 +1417,11 @@ fn collect_build_ghost(
         };
         slot
     } else {
-        let has_target = room
-            .machines
-            .iter()
-            .any(|m| m.occupies(coord.x(), coord.y()));
+        let has_target = in_reach
+            && room
+                .machines
+                .iter()
+                .any(|m| m.occupies(coord.x(), coord.y()));
         let center = tile_center_world(coord.x(), coord.y());
         let mut slot = SpriteSlot::simple(
             SpriteId::FxTelegraph,
@@ -1312,7 +1464,7 @@ pub(crate) fn sync_critters_and_talk(
     fixed_time: Res<Time<Fixed>>,
     ctx: RenderReadCtx,
     aura_assets: Res<LeaderAuraAssets>,
-    mut pools: ResMut<CritterRenderPools>,
+    pools: ResMut<CritterRenderPools>,
     mut queries: CritterQueries,
 ) {
     let interp_alpha = fixed_time.into_inner().overstep_fraction();
@@ -1323,9 +1475,10 @@ pub(crate) fn sync_critters_and_talk(
     let room = world.active_room_state();
     let tick_phase = f32::from(u16::try_from(world.tick % 1024).unwrap_or(0));
 
-    let mut desired_sprites = Vec::with_capacity(room.critters.len() * 3);
-    let mut desired_auras = Vec::new();
-    let mut desired_glyphs = Vec::new();
+    let pools = pools.into_inner();
+    pools.desired_sprites.clear();
+    pools.desired_auras.clear();
+    pools.desired_glyphs.clear();
 
     for critter in &room.critters {
         push_critter_visuals(
@@ -1333,30 +1486,50 @@ pub(crate) fn sync_critters_and_talk(
             juice.flashes.entity_flash(critter.id),
             interp_alpha,
             tick_phase,
-            &mut desired_sprites,
-            &mut desired_auras,
-            &mut desired_glyphs,
+            &mut pools.desired_sprites,
+            &mut pools.desired_auras,
+            &mut pools.desired_glyphs,
         );
+    }
+
+    for door in &room.doorways {
+        let door_pos = SubPos::tile_floor_origin(door.x, door.y);
+        if world.player.pos.manhattan_dist(door_pos) <= 2 * TILE_SUB {
+            let prompt = match door.target_room {
+                RoomId::RigInterior => "[W] RIG",
+                RoomId::ColonyVault => "[W] VAULT",
+                RoomId::CavernWorld => "[W] EXIT",
+            };
+            pools.desired_glyphs.push(GlyphSlot {
+                text: prompt,
+                color: Color::srgb(0.95, 0.84, 0.48),
+                pos: Vec3::new(
+                    (f32::from(door.x) + 0.5) * TILE_PX,
+                    (f32::from(door.y) * TILE_PX + 58.0).round(),
+                    z_layer::DISRUPTION_GLYPHS,
+                ),
+            });
+        }
     }
 
     sync_sprite_pool::<CritterPoolSprite, _>(
         &mut commands,
         atlas,
         &mut pools.sprites,
-        &desired_sprites,
+        &pools.desired_sprites,
         &mut queries.sprites,
     );
     sync_aura_pool(
         &mut commands,
         aura_assets,
         &mut pools.auras,
-        &desired_auras,
+        &pools.desired_auras,
         &mut queries.auras,
     );
     sync_glyph_pool(
         &mut commands,
         &mut pools.glyphs,
-        &desired_glyphs,
+        &pools.desired_glyphs,
         &mut queries.glyphs,
     );
 }
@@ -1381,7 +1554,8 @@ fn push_critter_visuals(
     auras: &mut Vec<AuraSlot>,
     glyphs: &mut Vec<GlyphSlot>,
 ) {
-    let (body_sprite, sprite_h) = critter_sprite_and_height(critter.caste);
+    let (body_sprite, pad) = critter_sprite_metrics(critter.caste);
+    let opaque_h = pad.opaque_height();
     let feet_x = sub_to_world(critter.pos.x.0);
     let feet_y = sub_to_world(critter.pos.y.0);
     let talk = eval_talk_pose(critter, interp_alpha);
@@ -1392,18 +1566,20 @@ fn push_critter_visuals(
     } else {
         z_layer::CRITTERS
     };
-    let mut body = SpriteSlot::simple(
-        body_sprite,
-        Vec3::new(
-            feet_x.round(),
-            (feet_y + sprite_h * 0.5 * talk.scale_y + talk.bob_y_px).round(),
-            body_z,
-        ),
+    let body_center = Vec2::new(
+        feet_x.round(),
+        (feet_y + pad.center_above_feet() * talk.scale_y + talk.bob_y_px).round(),
     );
+    let body_rot = if is_stunned {
+        Quat::from_rotation_z(0.26 * (tick_phase * 0.35).sin())
+    } else {
+        Quat::IDENTITY
+    };
+    let mut body = SpriteSlot::simple(body_sprite, body_center.extend(body_z));
     body.flip_x = critter.facing == Dir::Left;
     body.scale = Vec3::new(talk.scale_x, talk.scale_y, 1.0);
+    body.rotation = body_rot;
     if is_stunned {
-        body.rotation = Quat::from_rotation_z(0.26 * (tick_phase * 0.35).sin());
         body.color = Color::srgb(0.84, 0.92, 1.0);
     }
     if let Some((kind, _)) = flash {
@@ -1412,13 +1588,19 @@ fn push_critter_visuals(
     sprites.push(body);
 
     if let Some(mouth) = talk.mouth {
-        let mx = (feet_x + f32::from(talk.anchor_px.0) * talk.scale_x).round();
-        let my = (feet_y + talk.bob_y_px + f32::from(talk.anchor_px.1) * talk.scale_y).round();
+        let mouth_x = feet_x + f32::from(talk.anchor_px.0) * talk.scale_x;
+        let mouth_y = feet_y + talk.bob_y_px + f32::from(talk.anchor_px.1) * talk.scale_y;
+        let rel = body_rot * Vec3::new(mouth_x - body_center.x, mouth_y - body_center.y, 0.0);
         let mut mouth_slot = SpriteSlot::simple(
             mouth.sprite_id(),
-            Vec3::new(mx, my, z_layer::CRITTER_MOUTHS),
+            Vec3::new(
+                (body_center.x + rel.x).round(),
+                (body_center.y + rel.y).round(),
+                z_layer::CRITTER_MOUTHS,
+            ),
         );
         mouth_slot.flip_x = critter.facing == Dir::Left;
+        mouth_slot.rotation = body_rot;
         sprites.push(mouth_slot);
     }
 
@@ -1426,7 +1608,7 @@ fn push_critter_visuals(
         auras.push(AuraSlot {
             pos: Vec3::new(
                 feet_x.round(),
-                (feet_y + sprite_h * 0.5).round(),
+                (feet_y + opaque_h * 0.5).round(),
                 z_layer::LEADER_AURA,
             ),
             scale: 1.0 + 0.08 * (tick_phase * 0.12).sin(),
@@ -1448,7 +1630,7 @@ fn push_critter_visuals(
             emote_sprite_id(emote),
             Vec3::new(
                 feet_x.round(),
-                (feet_y + sprite_h + 10.0 + bob).round(),
+                (feet_y + opaque_h + 14.0 + bob).round(),
                 z_layer::INTENT_EMOTES,
             ),
         );
@@ -1463,7 +1645,7 @@ fn push_critter_visuals(
             color,
             pos: Vec3::new(
                 (feet_x + 16.0).round(),
-                (feet_y + sprite_h + 14.0 + bob).round(),
+                (feet_y + opaque_h + 18.0 + bob).round(),
                 z_layer::DISRUPTION_GLYPHS,
             ),
         });
@@ -1504,14 +1686,19 @@ fn sync_sprite_pool<M: Component + Default, F: QueryFilter>(
     for (idx, slot) in desired.iter().enumerate() {
         if let Some(&entity) = pool.get(idx) {
             if let Ok((mut sprite, mut tf, mut vis)) = query.get_mut(entity) {
-                sprite.image = atlas.handle(slot.sprite);
+                let target = atlas.handle(slot.sprite);
+                if sprite.image.id() != target.id() {
+                    sprite.image = target;
+                }
                 sprite.color = slot.color;
                 sprite.flip_x = slot.flip_x;
                 sprite.custom_size = slot.custom_size;
                 tf.translation = slot.pos;
                 tf.scale = slot.scale;
                 tf.rotation = slot.rotation;
-                *vis = Visibility::Inherited;
+                if *vis != Visibility::Inherited {
+                    *vis = Visibility::Inherited;
+                }
             }
         } else {
             let mut sprite = Sprite::from_image(atlas.handle(slot.sprite));
@@ -1530,7 +1717,9 @@ fn sync_sprite_pool<M: Component + Default, F: QueryFilter>(
         }
     }
     for &entity in pool.iter().skip(desired.len()) {
-        if let Ok((_, _, mut vis)) = query.get_mut(entity) {
+        if let Ok((_, _, mut vis)) = query.get_mut(entity)
+            && *vis != Visibility::Hidden
+        {
             *vis = Visibility::Hidden;
         }
     }
@@ -1548,7 +1737,9 @@ fn sync_aura_pool(
             if let Ok((mut tf, mut vis)) = query.get_mut(entity) {
                 tf.translation = slot.pos;
                 tf.scale = Vec3::splat(slot.scale);
-                *vis = Visibility::Inherited;
+                if *vis != Visibility::Inherited {
+                    *vis = Visibility::Inherited;
+                }
             }
         } else {
             let entity = commands
@@ -1564,7 +1755,9 @@ fn sync_aura_pool(
         }
     }
     for &entity in pool.iter().skip(desired.len()) {
-        if let Ok((_, mut vis)) = query.get_mut(entity) {
+        if let Ok((_, mut vis)) = query.get_mut(entity)
+            && *vis != Visibility::Hidden
+        {
             *vis = Visibility::Hidden;
         }
     }
@@ -1584,7 +1777,9 @@ fn sync_glyph_pool(
                 }
                 color.0 = slot.color;
                 tf.translation = slot.pos;
-                *vis = Visibility::Inherited;
+                if *vis != Visibility::Inherited {
+                    *vis = Visibility::Inherited;
+                }
             }
         } else {
             let entity = commands
@@ -1601,19 +1796,21 @@ fn sync_glyph_pool(
         }
     }
     for &entity in pool.iter().skip(desired.len()) {
-        if let Ok((_, _, _, mut vis)) = query.get_mut(entity) {
+        if let Ok((_, _, _, mut vis)) = query.get_mut(entity)
+            && *vis != Visibility::Hidden
+        {
             *vis = Visibility::Hidden;
         }
     }
 }
 
-fn flash_tint(kind: FlashKind) -> Color {
-    let [r, g, b, _] = kind.rgba();
-    Color::srgb(
-        f32::from(r) / 255.0,
-        f32::from(g) / 255.0,
-        f32::from(b) / 255.0,
-    )
+const fn flash_tint(kind: FlashKind) -> Color {
+    match kind {
+        FlashKind::HitWhite => Color::linear_rgb(3.6, 3.6, 3.6),
+        FlashKind::CritGold => Color::linear_rgb(3.2, 2.5, 0.8),
+        FlashKind::DamageRed => Color::linear_rgb(2.8, 0.7, 0.7),
+        FlashKind::OverclockCyan => Color::linear_rgb(0.9, 3.0, 2.9),
+    }
 }
 
 fn sync_particle_pool(
@@ -1641,7 +1838,9 @@ fn sync_particle_pool(
                 sprite.color = color;
                 sprite.custom_size = Some(size);
                 tf.translation = pos;
-                *vis = Visibility::Inherited;
+                if *vis != Visibility::Inherited {
+                    *vis = Visibility::Inherited;
+                }
             }
         } else {
             let entity = commands
@@ -1657,7 +1856,9 @@ fn sync_particle_pool(
         used += 1;
     }
     for &entity in pool.iter().skip(used) {
-        if let Ok((_, _, mut vis)) = query.get_mut(entity) {
+        if let Ok((_, _, mut vis)) = query.get_mut(entity)
+            && *vis != Visibility::Hidden
+        {
             *vis = Visibility::Hidden;
         }
     }
@@ -1679,18 +1880,132 @@ const fn machine_sprite_id(kind: MachineKind) -> SpriteId {
     }
 }
 
-const fn critter_sprite_and_height(caste: Caste) -> (SpriteId, f32) {
+pub(crate) const fn critter_sprite_metrics(caste: Caste) -> (SpriteId, SpritePadding) {
     match caste {
-        Caste::SlimeGrazer => (SpriteId::EnemySlime, 48.0),
-        Caste::SlimeCrown => (SpriteId::EnemySlimeCrown, 56.0),
-        Caste::BeetleMiner => (SpriteId::EnemyBeetle, 48.0),
-        Caste::BeetleGuard => (SpriteId::EnemyBeetleGuard, 48.0),
-        Caste::BeetleMatriarch => (SpriteId::EnemyBeetleMatriarch, 56.0),
-        Caste::GoblinScavenger => (SpriteId::EnemyGoblinScavenger, 48.0),
-        Caste::GoblinChef => (SpriteId::EnemyGoblinChef, 48.0),
-        Caste::GoblinTinker => (SpriteId::EnemyGoblinTinker, 48.0),
-        Caste::GoblinWarchief => (SpriteId::EnemyGoblinWarchief, 56.0),
-        Caste::CaveGrub => (SpriteId::EnemyGrub, 40.0),
+        Caste::SlimeGrazer => (
+            SpriteId::EnemySlime,
+            SpritePadding {
+                height: 48,
+                top_pad: 8,
+                bot_pad: 8,
+            },
+        ),
+        Caste::SlimeCrown => (
+            SpriteId::EnemySlimeCrown,
+            SpritePadding {
+                height: 56,
+                top_pad: 3,
+                bot_pad: 3,
+            },
+        ),
+        Caste::BeetleMiner => (
+            SpriteId::EnemyBeetle,
+            SpritePadding {
+                height: 48,
+                top_pad: 10,
+                bot_pad: 11,
+            },
+        ),
+        Caste::BeetleGuard => (
+            SpriteId::EnemyBeetleGuard,
+            SpritePadding {
+                height: 48,
+                top_pad: 10,
+                bot_pad: 11,
+            },
+        ),
+        Caste::BeetleMatriarch => (
+            SpriteId::EnemyBeetleMatriarch,
+            SpritePadding {
+                height: 56,
+                top_pad: 10,
+                bot_pad: 11,
+            },
+        ),
+        Caste::GoblinScavenger => (
+            SpriteId::EnemyGoblinScavenger,
+            SpritePadding {
+                height: 48,
+                top_pad: 1,
+                bot_pad: 1,
+            },
+        ),
+        Caste::GoblinChef => (
+            SpriteId::EnemyGoblinChef,
+            SpritePadding {
+                height: 48,
+                top_pad: 1,
+                bot_pad: 1,
+            },
+        ),
+        Caste::GoblinTinker => (
+            SpriteId::EnemyGoblinTinker,
+            SpritePadding {
+                height: 48,
+                top_pad: 1,
+                bot_pad: 1,
+            },
+        ),
+        Caste::GoblinWarchief => (
+            SpriteId::EnemyGoblinWarchief,
+            SpritePadding {
+                height: 56,
+                top_pad: 4,
+                bot_pad: 5,
+            },
+        ),
+        Caste::CaveGrub => (
+            SpriteId::EnemyGrub,
+            SpritePadding {
+                height: 40,
+                top_pad: 9,
+                bot_pad: 10,
+            },
+        ),
+    }
+}
+
+const fn hero_sprite_padding(sprite: SpriteId) -> SpritePadding {
+    if matches!(sprite, SpriteId::HeroAction) {
+        SpritePadding {
+            height: 48,
+            top_pad: 4,
+            bot_pad: 5,
+        }
+    } else {
+        SpritePadding {
+            height: 48,
+            top_pad: 0,
+            bot_pad: 0,
+        }
+    }
+}
+
+const fn nest_sprite_padding(sprite: SpriteId) -> SpritePadding {
+    if matches!(sprite, SpriteId::TileSlimeNest | SpriteId::TileBeetleBurrow) {
+        SpritePadding {
+            height: 48,
+            top_pad: 9,
+            bot_pad: 5,
+        }
+    } else if matches!(sprite, SpriteId::TileGoblinCauldron) {
+        SpritePadding {
+            height: 48,
+            top_pad: 1,
+            bot_pad: 1,
+        }
+    } else if matches!(sprite, SpriteId::TileGrubHoard) {
+        SpritePadding {
+            height: 48,
+            top_pad: 8,
+            bot_pad: 9,
+        }
+    } else {
+        SpritePadding {
+            height: 48,
+            top_pad: 0,
+            bot_pad: 0,
+        }
     }
 }
 
@@ -1752,6 +2067,7 @@ mod tests {
             z_layer::ROOM_PROPS_NESTS,
             z_layer::TERRAIN_TILES,
             z_layer::RIG_CHASSIS,
+            z_layer::DOOR_HATCH,
             z_layer::RIG_CANNONS,
             z_layer::MACHINES,
             z_layer::LEADER_AURA,
@@ -1834,5 +2150,64 @@ mod tests {
             }
         }
         assert!(saw_open_mouth);
+    }
+
+    #[test]
+    fn camera_follows_left_lift_ceiling_and_clamps_for_16_10_viewports() {
+        let mut world = SimWorld::new(42);
+        let view_16_9 = Vec2::new(VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+        let view_16_10 = Vec2::new(1280.0, 800.0);
+
+        world.player.pos = SubPos::tile_floor_origin(20, 19);
+        let left_cam = camera_target_for_world(&world, view_16_9);
+        let player_x = sub_to_world(world.player.pos.x.0);
+        assert!(
+            (player_x - left_cam.x).abs() <= VIRTUAL_WIDTH * 0.5 - 3.0 * TILE_PX,
+            "starter lift x=20 must stay comfortably inside viewport"
+        );
+
+        world.player.pos = SubPos::tile_floor_origin(12, 33);
+        let ceil_cam = camera_target_for_world(&world, view_16_9);
+        assert!(ceil_cam.y > 26.0 * TILE_PX);
+        assert!(ceil_cam.y <= 40.0 * TILE_PX - VIRTUAL_HEIGHT * 0.5);
+
+        world.player.pos = SubPos::tile_floor_origin(41, 22);
+        let rig_cam = camera_target_for_world(&world, view_16_10);
+        assert!(rig_cam.x <= 64.0 * TILE_PX - view_16_10.x * 0.5);
+        assert!(rig_cam.y >= view_16_10.y * 0.5);
+        assert!(rig_cam.y <= 40.0 * TILE_PX - view_16_10.y * 0.5);
+    }
+
+    #[test]
+    fn calibrated_padding_grounding_and_directional_shell_rotation() {
+        let (_, beetle_pad) = critter_sprite_metrics(Caste::BeetleMiner);
+        assert!((beetle_pad.center_above_feet() - 13.0).abs() < f32::EPSILON);
+        assert!((beetle_pad.opaque_height() - 27.0).abs() < f32::EPSILON);
+
+        let (_, crown_pad) = critter_sprite_metrics(Caste::SlimeCrown);
+        assert!((crown_pad.center_above_feet() - 25.0).abs() < f32::EPSILON);
+        assert!((crown_pad.opaque_height() - 50.0).abs() < f32::EPSILON);
+
+        assert!(
+            (hero_sprite_padding(SpriteId::HeroAction).center_above_feet() - 19.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (nest_sprite_padding(SpriteId::TileGrubHoard).center_above_feet() - 15.0).abs()
+                < f32::EPSILON
+        );
+
+        let right_rot = projectile_rotation(SpriteId::ShellSlug, 44, 0);
+        let right_dir = right_rot * Vec3::new(FRAC_PI_4.cos(), FRAC_PI_4.sin(), 0.0);
+        assert!(right_dir.x > 0.99 && right_dir.y.abs() < 0.02);
+
+        let left_rot = projectile_rotation(SpriteId::ShellSlag, -32, 0);
+        let left_dir = left_rot * Vec3::new(FRAC_PI_4.cos(), FRAC_PI_4.sin(), 0.0);
+        assert!(left_dir.x < -0.99 && left_dir.y.abs() < 0.02);
+
+        assert_eq!(
+            projectile_rotation(SpriteId::ShellOvercharge, 30, 0),
+            Quat::IDENTITY
+        );
     }
 }
