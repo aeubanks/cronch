@@ -1,0 +1,27 @@
+# CRONCH Architecture
+
+## Crate Boundaries
+
+- `crates/cronch-core` (active library crate): Pure Rust, zero external dependencies. Owns all simulation state, deterministic world generation, factory automation, colony behavior, player mechanics, and siege combat (currently bootstrapped as a minimal compiling crate).
+- `crates/cronch-app` (planned binary crate, not yet in workspace members): Thin Bevy 0.20 presentation, input, audio, and UI shell depending strictly one-way on `cronch-core`. Holds simulation state in a Bevy resource, steps at fixed 60 Hz, and renders immutable simulation snapshots and emitted events.
+
+Dependency direction is strictly `cronch-app -> cronch-core`. `cronch-core` never depends on rendering, audio, windowing, or OS crates.
+
+## Simulation Architecture & Invariants
+
+- **Deterministic 60 Hz fixed-step core**: All positions and velocities use fixed-point integer sub-tile coordinates with zero floating-point math, zero `HashMap`/`HashSet` iteration, and a seeded PRNG. Identical seed and input streams produce identical state transitions and events.
+- **3-Room `RoomId` layout**: World state is partitioned into three distinct spatial rooms addressed by `RoomId`, keeping room-local geometry, entities, and transitions explicit and bounded.
+- **3-Species living colony**: Three subterranean critter species operate with distinct caste and leader behaviors that interact with harvesting, processing, and siege combat.
+- **3-Dreadnought gauntlet and Endless mode**: Rival encounters advance sequentially through three escalating dreadnoughts while factory state persists, followed by Endless scaling after the gauntlet clears.
+- **Construct-valid domain types**: Coordinates, entity identifiers, active hit points, recipes, and phase transitions use private fields, `NonZero*` types, and exhaustive enums so illegal states cannot be constructed.
+
+## Art Pipeline & Cross-Platform Targets
+
+- **Hi-Fi Muted Pixel Art PNG sprites**: Canonical sprites live under `assets/sprites/*.png` and load through Bevy 0.20's built-in PNG decoder using `ImageSampler::nearest()`, with zero `resvg` or vector-rasterizer dependencies.
+- **Linux and macOS portability**: Both platforms are first-class targets. The repository contains no `.cargo/config.toml` linker or CPU overrides, no Linux-only dependencies, and no hardcoded OS paths.
+
+## Codebase Hygiene Gates
+
+- **Zero code comments**: All Rust source files under `crates/` and `src/` must contain zero comments (`//`, `///`, `//!`, `/* ... */`), enforced deterministically by `.design-checks.sh`.
+- **Workspace lint baseline**: `unsafe_code = "forbid"`, `unused = "deny"`, Clippy `all = "deny"`, `pedantic = "warn"`, and `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro` denied in production code (test-only allowances configured in `clippy.toml`).
+- **Asset integrity**: `.design-checks.sh` validates every `assets/sprites/*.png` file for a valid PNG signature, `IHDR` header, and non-zero dimensions alongside `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`.
